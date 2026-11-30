@@ -58,20 +58,96 @@ internal static class XzBlock
         unpaddedSize = 0;
         uncompressedSize = 0;
 
-        // Read block header size byte (0 = index indicator)
+        byte[]? header = ReadBlockHeaderBytes(stream);
+        if (header == null)
+            return false; // Index indicator
+        ReadBlockBodyToBuffer(stream, header, checkType, out outputBuffer, out outputLength,
+            out unpaddedSize, out uncompressedSize, maxOutputSize);
+        return true;
+    }
+
+    /// <summary>
+    /// Reads a block header (size byte through CRC32), or returns null at the index indicator.
+    /// The CRC32 is verified by the caller's parser.
+    /// </summary>
+    internal static byte[]? ReadBlockHeaderBytes(Stream stream)
+    {
         int headerSizeByte = stream.ReadByte();
         if (headerSizeByte < 0)
             throw new LzmaDataErrorException("Unexpected end of XZ stream.");
         if (headerSizeByte == 0)
-            return false; // Index indicator
+            return null;
+        byte[] header = new byte[(headerSizeByte + 1) * 4];
+        header[0] = (byte)headerSizeByte;
+        ReadExact(stream, header.AsSpan(1));
+        return header;
+    }
 
-        int headerSize = (headerSizeByte + 1) * 4;
-        byte[] headerBuf = ArrayPool<byte>.Shared.Rent(headerSize);
-        try
+    /// <summary>
+    /// The header fields that decide how a block is decoded. Sizes are -1 when absent.
+    /// </summary>
+    internal readonly record struct BlockHeaderInfo(
+        long CompressedSize, long UncompressedSize, int DictSize, bool HasFilters);
+
+    /// <summary>
+    /// Validates a block header (CRC32, flags, filter chain, padding) and returns its fields.
+    /// Unlike <see cref="ReadBlockBodyToBuffer"/>, sizes above 2 GiB are accepted here.
+    /// </summary>
+    internal static BlockHeaderInfo ParseBlockHeader(byte[] header)
+    {
+        int headerDataLen = header.Length - 4;
+        var data = header.AsSpan(0, headerDataLen);
+        if (!Crc32.Verify(data, header.AsSpan(headerDataLen, 4)))
+            throw new LzmaDataErrorException("XZ block header CRC32 mismatch.");
+        byte flags = header[1];
+        if ((flags & 0x3C) != 0)
+            throw new LzmaDataErrorException("Reserved bits set in XZ block flags.");
+        int pos = 2;
+        long comp = (flags & 0x40) != 0 ? ToVli(ReadMultibyteInt(data, ref pos)) : -1;
+        long uncomp = (flags & 0x80) != 0 ? ToVli(ReadMultibyteInt(data, ref pos)) : -1;
+        if (comp == 0)
+            throw new LzmaDataErrorException("XZ block compressed size is zero.");
+        int numFilters = (flags & 0x03) + 1;
+        ulong id = 0;
+        byte[] props = [];
+        for (int f = 0; f < numFilters; f++)
         {
-            headerBuf[0] = (byte)headerSizeByte;
-            ReadExact(stream, headerBuf.AsSpan(1, headerSize - 1));
+            id = ReadMultibyteInt(data, ref pos);
+            ulong size = ReadMultibyteInt(data, ref pos);
+            if (size > (ulong)(headerDataLen - pos))
+                throw new LzmaDataErrorException("XZ filter properties exceed the block header.");
+            props = data.Slice(pos, (int)size).ToArray();
+            pos += (int)size;
+            if (!FilterFactory.IsSupported(id))
+                throw new LzmaException($"Unsupported XZ filter: 0x{id:X}.");
+        }
+        if (id != XzConstants.FilterIdLzma2)
+            throw new LzmaException("Last filter in XZ block must be LZMA2.");
+        if (props.Length != 1)
+            throw new LzmaDataErrorException("Invalid LZMA2 filter properties size.");
+        foreach (byte b in data[pos..])
+            if (b != 0) throw new LzmaDataErrorException("Non-zero padding in XZ block header.");
+        return new BlockHeaderInfo(comp, uncomp, Lzma2Encoder.DecodeDictSize(props[0]), numFilters > 1);
+    }
 
+    private static long ToVli(ulong value) => value <= long.MaxValue / 4
+        ? (long)value
+        : throw new LzmaDataErrorException("XZ block size field is out of range.");
+
+    /// <summary>
+    /// Decodes the rest of a block whose header was already read into <paramref name="headerBuf"/>.
+    /// </summary>
+    internal static void ReadBlockBodyToBuffer(Stream stream, byte[] headerBuf, int checkType,
+        out byte[]? outputBuffer, out int outputLength,
+        out long unpaddedSize, out long uncompressedSize,
+        long maxOutputSize)
+    {
+        outputBuffer = null;
+        outputLength = 0;
+        unpaddedSize = 0;
+        uncompressedSize = 0;
+        int headerSize = headerBuf.Length;
+        {
             // Verify CRC32 of header
             int headerDataLen = headerSize - 4;
             if (!Crc32.Verify(headerBuf.AsSpan(0, headerDataLen),
@@ -186,7 +262,7 @@ internal static class XzBlock
                     hasUncompressedSize ? uncompSizeField : -1,
                     bcjFilters, checkType, out outputBuffer, out outputLength,
                     out uncompressedSize, out unpaddedSize, headerSize, maxOutputSize);
-                return true; // Already handled output, padding, and check
+                return; // Already handled output, padding, and check
             }
 
             try
@@ -253,79 +329,58 @@ internal static class XzBlock
                     ArrayPool<byte>.Shared.Return(compressedRented);
             }
         }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(headerBuf);
-        }
-
-        return true;
     }
 
     /// <summary>
-    /// Reads one complete raw (still compressed) block from the stream without decoding it.
-    /// Returns false if an index indicator (0x00) is found instead of a block.
-    /// The returned stream is positioned at 0 and exposable, so
-    /// <see cref="ReadBlockToBuffer"/> can decode it without copying.
-    /// Used by parallel block decompression to separate I/O from CPU-bound decoding.
+    /// Copies a block whose header was already read into a stream positioned at 0
+    /// (header included), for <see cref="ReadBlockToBuffer"/>. Sized blocks are copied
+    /// whole. Unsized blocks are copied chunk by chunk until the end marker, or until
+    /// more than <paramref name="stopAbove"/> bytes (compressed or uncompressed) were seen; then
+    /// <c>Complete</c> is false and the stream holds the chunks read so far.
     /// </summary>
-    internal static bool ReadRawBlock(Stream stream, int checkType, out MemoryStream? rawBlock)
+    internal static async ValueTask<(MemoryStream Raw, bool Complete, long UncompressedSoFar)> ReadRawBlockBodyAsync(
+        Stream stream, byte[] header, BlockHeaderInfo info, int checkType, long stopAbove,
+        bool async, CancellationToken cancellationToken)
     {
-        rawBlock = null;
-
-        int headerSizeByte = stream.ReadByte();
-        if (headerSizeByte < 0)
-            throw new LzmaDataErrorException("Unexpected end of XZ stream.");
-        if (headerSizeByte == 0)
-            return false; // Index indicator
-
-        var raw = new MemoryStream();
+        int checkSize = XzConstants.GetCheckSize(checkType);
+        // Presize from the header, but never trust it for more than a few MiB up front.
+        long declared = info.CompressedSize >= 0 ? header.Length + info.CompressedSize + 3 + checkSize : 0;
+        var raw = new MemoryStream((int)Math.Min(declared, 4 << 20));
         try
         {
-            int headerSize = (headerSizeByte + 1) * 4;
-            byte[] header = ArrayPool<byte>.Shared.Rent(headerSize);
-            long compressedSize;
-            try
+            raw.Write(header, 0, header.Length);
+            long compressed;
+            long uncompressed;
+            if (info.CompressedSize >= 0)
             {
-                header[0] = (byte)headerSizeByte;
-                ReadExact(stream, header.AsSpan(1, headerSize - 1));
-                raw.Write(header, 0, headerSize);
-
-                int headerDataLength = headerSize - 4;
-                if (!Crc32.Verify(header.AsSpan(0, headerDataLength),
-                        header.AsSpan(headerDataLength, 4)))
-                    throw new LzmaDataErrorException("XZ block header CRC32 mismatch.");
-
-                byte flags = header[1];
-                if ((flags & 0x3C) != 0)
-                    throw new LzmaDataErrorException("Reserved bits set in XZ block flags.");
-
-                if ((flags & 0x40) != 0)
-                {
-                    int pos = 2;
-                    compressedSize = ToSupportedSize(
-                        ReadMultibyteInt(header.AsSpan(0, headerDataLength), ref pos),
-                        "XZ block compressed size");
-                    CopyExact(stream, raw, (int)compressedSize);
-                }
+                if (declared > int.MaxValue - 64)
+                    throw new LzmaDataErrorException("XZ block is too large for this decoder.");
+                compressed = info.CompressedSize;
+                if (async)
+                    await CopyExactAsync(stream, raw, (int)compressed, cancellationToken).ConfigureAwait(false);
                 else
-                {
-                    long start = raw.Length;
-                    CopyLzma2Stream(stream, raw);
-                    compressedSize = raw.Length - start;
-                }
+                    CopyExact(stream, raw, (int)compressed);
+                uncompressed = info.UncompressedSize >= 0
+                    ? info.UncompressedSize
+                    : GetLzma2UncompressedSize(raw.GetBuffer().AsSpan(header.Length, (int)compressed), stopAbove);
             }
-            finally
+            else
             {
-                ArrayPool<byte>.Shared.Return(header);
+                uncompressed = async
+                    ? (await CopyLzma2StreamAsync(stream, raw, cancellationToken, stopAbove).ConfigureAwait(false)).UncompressedSize
+                    : CopyLzma2Stream(stream, raw, stopAbove);
+                compressed = raw.Length - header.Length;
+                if (uncompressed < 0) // stopped early: too large to buffer
+                    return (Rewind(raw, header.Length), false, uncompressed);
             }
 
-            int paddingSize = (4 - ((int)compressedSize & 3)) & 3;
-            int checkSize = XzConstants.GetCheckSize(checkType);
-            CopyExact(stream, raw, paddingSize + checkSize);
-
-            raw.Position = 0;
-            rawBlock = raw;
-            return true;
+            int tail = (int)((4 - (compressed & 3)) & 3) + checkSize;
+            if (async)
+                await CopyExactAsync(stream, raw, tail, cancellationToken).ConfigureAwait(false);
+            else
+                CopyExact(stream, raw, tail);
+            bool complete = uncompressed <= stopAbove; // a sized block that decodes too large is streamed
+            return (Rewind(raw, complete ? 0 : header.Length), complete, uncompressed);
         }
         catch
         {
@@ -334,96 +389,22 @@ internal static class XzBlock
         }
     }
 
-    /// <summary>
-    /// Asynchronously reads one complete block from the source, then performs CPU-bound decoding.
-    /// </summary>
-    internal static async ValueTask<BlockBufferResult> ReadBlockToBufferAsync(
-        Stream stream, int checkType, long maxOutputSize = long.MaxValue,
-        CancellationToken cancellationToken = default)
+    private static MemoryStream Rewind(MemoryStream raw, int position)
     {
-        using MemoryStream? rawBlock = await ReadRawBlockAsync(stream, checkType, cancellationToken)
-            .ConfigureAwait(false);
-        if (rawBlock == null)
-            return new BlockBufferResult(false, null, 0, 0, 0);
-
-        bool hasBlock = ReadBlockToBuffer(rawBlock, checkType, out byte[]? buffer,
-            out int length, out long unpaddedSize, out long uncompressedSize, maxOutputSize);
-        return new BlockBufferResult(hasBlock, buffer, length, unpaddedSize, uncompressedSize);
+        raw.Position = position;
+        return raw;
     }
 
-    /// <summary>
-    /// Asynchronously reads one complete raw (still compressed) block from the
-    /// stream without decoding it, or returns null when the index indicator is
-    /// found instead. The returned stream is positioned at 0 and exposable.
-    /// Used by async parallel block decompression to separate I/O from CPU work.
-    /// </summary>
-    internal static async ValueTask<MemoryStream?> ReadRawBlockAsync(
-        Stream stream, int checkType, CancellationToken cancellationToken = default)
+    internal static async ValueTask<byte[]?> ReadBlockHeaderBytesAsync(Stream stream, CancellationToken cancellationToken)
     {
-        var rawBlock = new MemoryStream();
-        byte[] oneByte = new byte[1];
-        await ReadExactAsync(stream, oneByte, cancellationToken).ConfigureAwait(false);
-        int headerSizeByte = oneByte[0];
-        if (headerSizeByte == 0)
-        {
-            rawBlock.Dispose();
+        byte[] first = new byte[1];
+        await ReadExactAsync(stream, first, cancellationToken).ConfigureAwait(false);
+        if (first[0] == 0)
             return null;
-        }
-
-        int headerSize = (headerSizeByte + 1) * 4;
-        byte[] header = ArrayPool<byte>.Shared.Rent(headerSize);
-        try
-        {
-            header[0] = (byte)headerSizeByte;
-            await ReadExactAsync(stream, header.AsMemory(1, headerSize - 1), cancellationToken)
-                .ConfigureAwait(false);
-            await rawBlock.WriteAsync(header.AsMemory(0, headerSize), cancellationToken)
-                .ConfigureAwait(false);
-
-            int headerDataLength = headerSize - 4;
-            if (headerDataLength < 2)
-                throw new LzmaDataErrorException("XZ block header is too short.");
-            if (!Crc32.Verify(header.AsSpan(0, headerDataLength),
-                    header.AsSpan(headerDataLength, 4)))
-                throw new LzmaDataErrorException("XZ block header CRC32 mismatch.");
-
-            byte flags = header[1];
-            if ((flags & 0x3C) != 0)
-                throw new LzmaDataErrorException("Reserved bits set in XZ block flags.");
-            bool hasCompressedSize = (flags & 0x40) != 0;
-            long compressedSize;
-            if (hasCompressedSize)
-            {
-                int pos = 2;
-                compressedSize = ToSupportedSize(
-                    ReadMultibyteInt(header.AsSpan(0, headerDataLength), ref pos),
-                    "XZ block compressed size");
-                await CopyExactAsync(stream, rawBlock, (int)compressedSize, cancellationToken)
-                    .ConfigureAwait(false);
-            }
-            else
-            {
-                (compressedSize, _) = await CopyLzma2StreamAsync(
-                    stream, rawBlock, cancellationToken).ConfigureAwait(false);
-            }
-
-            int paddingSize = (4 - ((int)compressedSize & 3)) & 3;
-            int checkSize = XzConstants.GetCheckSize(checkType);
-            await CopyExactAsync(stream, rawBlock, paddingSize + checkSize, cancellationToken)
-                .ConfigureAwait(false);
-        }
-        catch
-        {
-            rawBlock.Dispose();
-            throw;
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(header);
-        }
-
-        rawBlock.Position = 0;
-        return rawBlock;
+        byte[] header = new byte[(first[0] + 1) * 4];
+        header[0] = first[0];
+        await ReadExactAsync(stream, header.AsMemory(1), cancellationToken).ConfigureAwait(false);
+        return header;
     }
 
     /// <summary>
@@ -465,18 +446,34 @@ internal static class XzBlock
     {
         outputBuffer = null!;
         outputLength = 0;
-        using var compMs = new MemoryStream();
-        long decodedSize = CopyLzma2Stream(stream, compMs);
+        long decodedSize;
+        ReadOnlyMemory<byte> compressedData;
+        MemoryStream? compMs = null;
+        if (stream is MemoryStream source && source.TryGetBuffer(out ArraySegment<byte> segment))
+        {
+            // A raw block already buffered in memory: find the end marker in place
+            // instead of copying the LZMA2 data a second time.
+            int start = segment.Offset + (int)source.Position;
+            int available = (int)(source.Length - source.Position);
+            decodedSize = ScanLzma2(segment.Array!.AsSpan(start, available), long.MaxValue, out int end);
+            compressedData = segment.Array.AsMemory(start, end);
+            source.Position += end;
+        }
+        else
+        {
+            compMs = new MemoryStream();
+            decodedSize = CopyLzma2Stream(stream, compMs);
+            compressedData = compMs.GetBuffer().AsMemory(0, checked((int)compMs.Length));
+        }
+        using var ownedCopy = compMs;
         if (expectedUncompSize >= 0 && decodedSize != expectedUncompSize)
             throw new LzmaDataErrorException("XZ block uncompressed size mismatch.");
         if (decodedSize > maxOutputSize)
             throw new LzmaMemoryLimitException(
                 $"XZ block claims {decodedSize:N0} uncompressed bytes, exceeding the configured limit.");
 
-        int compressedSize = checked((int)compMs.Length);
-        byte[] decompBuf = DecodeLzma2(
-            compMs.GetBuffer().AsMemory(0, compressedSize), dictSize, decodedSize,
-            out int decompressed);
+        int compressedSize = compressedData.Length;
+        byte[] decompBuf = DecodeLzma2(compressedData, dictSize, decodedSize, out int decompressed);
         try
         {
             if (bcjFilters != null)
@@ -808,9 +805,10 @@ internal static class XzBlock
         }
     }
 
-    private static long CopyLzma2Stream(Stream input, Stream output)
+    private static long CopyLzma2Stream(Stream input, Stream output, long stopAbove = long.MaxValue)
     {
         long uncompressedSize = 0;
+        long copied = 0; // LZMA2 bytes copied: bounds memory even when chunks claim tiny outputs
         Span<byte> sizes = stackalloc byte[4];
         while (true)
         {
@@ -828,6 +826,9 @@ internal static class XzBlock
                 int dataSize = (high << 8 | low) + 1;
                 uncompressedSize = AddUncompressedSize(uncompressedSize, dataSize);
                 CopyExact(input, output, dataSize);
+                copied += 3 + dataSize;
+                if (uncompressedSize > stopAbove || copied > stopAbove)
+                    return -1;
                 continue;
             }
 
@@ -844,11 +845,14 @@ internal static class XzBlock
             if (control >= 0xC0)
                 output.WriteByte((byte)ReadRequiredByte(input, "Truncated LZMA2 properties."));
             CopyExact(input, output, compressedSize);
+            copied += 6 + compressedSize;
+            if (uncompressedSize > stopAbove || copied > stopAbove)
+                return -1; // stopped at a chunk boundary; the caller streams the rest
         }
     }
 
     private static async ValueTask<(long CompressedSize, long UncompressedSize)> CopyLzma2StreamAsync(
-        Stream input, Stream output, CancellationToken cancellationToken)
+        Stream input, Stream output, CancellationToken cancellationToken, long stopAbove = long.MaxValue)
     {
         long compressedSize = 0;
         long uncompressedSize = 0;
@@ -873,6 +877,8 @@ internal static class XzBlock
                 uncompressedSize = AddUncompressedSize(uncompressedSize, dataSize);
                 await CopyExactAsync(input, output, dataSize, cancellationToken).ConfigureAwait(false);
                 compressedSize += dataSize;
+                if (uncompressedSize > stopAbove || compressedSize > stopAbove)
+                    return (compressedSize, -1);
                 continue;
             }
 
@@ -896,20 +902,36 @@ internal static class XzBlock
             await CopyExactAsync(input, output, chunkCompressedSize, cancellationToken)
                 .ConfigureAwait(false);
             compressedSize += chunkCompressedSize;
+            if (uncompressedSize > stopAbove || compressedSize > stopAbove)
+                return (compressedSize, -1); // stopped at a chunk boundary
         }
     }
 
-    private static long GetLzma2UncompressedSize(ReadOnlySpan<byte> data)
+    private static long GetLzma2UncompressedSize(ReadOnlySpan<byte> data, long stopAbove = long.MaxValue)
+    {
+        long uncompressedSize = ScanLzma2(data, stopAbove, out int end);
+        if (end >= 0 && end != data.Length)
+            throw new LzmaDataErrorException("Trailing data after the LZMA2 end marker.");
+        return uncompressedSize;
+    }
+
+    /// <summary>
+    /// Walks LZMA2 chunk headers in <paramref name="data"/> and sums the chunks'
+    /// uncompressed sizes. <paramref name="end"/> is the offset just past the end
+    /// marker, or -1 when the sum passed <paramref name="stopAbove"/> first.
+    /// Bytes after the end marker are not examined.
+    /// </summary>
+    private static long ScanLzma2(ReadOnlySpan<byte> data, long stopAbove, out int end)
     {
         int pos = 0;
         long uncompressedSize = 0;
+        end = -1;
         while (pos < data.Length)
         {
             int control = data[pos++];
             if (control == 0)
             {
-                if (pos != data.Length)
-                    throw new LzmaDataErrorException("Trailing data after the LZMA2 end marker.");
+                end = pos;
                 return uncompressedSize;
             }
 
@@ -921,6 +943,8 @@ internal static class XzBlock
                 EnsureAvailable(data, pos, dataSize, "Truncated LZMA2 uncompressed chunk.");
                 pos += dataSize;
                 uncompressedSize = AddUncompressedSize(uncompressedSize, dataSize);
+                if (uncompressedSize > stopAbove)
+                    return uncompressedSize;
                 continue;
             }
 
@@ -940,6 +964,8 @@ internal static class XzBlock
             EnsureAvailable(data, pos, compressedSize, "Truncated LZMA2 compressed chunk.");
             pos += compressedSize;
             uncompressedSize = AddUncompressedSize(uncompressedSize, chunkUncompressedSize);
+            if (uncompressedSize > stopAbove)
+                return uncompressedSize;
         }
 
         throw new LzmaDataErrorException("LZMA2 end marker is missing.");

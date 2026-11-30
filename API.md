@@ -327,6 +327,10 @@ blocks are read with async I/O; decoding runs on worker threads).
 
 `XzDecompressStream` supports reading **concatenated XZ streams** — multiple XZ streams appended back-to-back, optionally separated by null-byte padding (multiples of 4 bytes). This is compatible with `xz --keep` and `cat file1.xz file2.xz > combined.xz`.
 
+### Large Blocks
+
+Blocks that decode to at most 256 MiB are decoded whole, so their integrity check is verified before any of their data is returned. Larger blocks without BCJ/Delta filters are decoded a chunk at a time through a window of about twice the dictionary size, so memory stays bounded however large the block is. This is the case for single-threaded `xz` output (`xz -T1`, older xz versions), which stores a whole file in one block. Like `xz -d`, such a block's data is returned as it is decoded, and corruption is reported by an `LzmaDataErrorException` at the end of the block, after earlier data was returned. Filtered blocks larger than 2 GiB are not supported.
+
 ### Stream Properties
 
 | Property | Value |
