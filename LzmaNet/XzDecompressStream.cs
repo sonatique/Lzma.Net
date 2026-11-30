@@ -76,10 +76,17 @@ public sealed class XzDecompressStream : Stream
             _pendingStream = (header, info, null);
             return null;
         }
+        // Stop buffering at the output limit too: a block past it fails in the
+        // streaming decoder once it reaches the limit, without buffering the rest.
+        // (Filtered blocks cannot be streamed, so they are always buffered whole.)
+        long stopAbove = info.HasFilters ? long.MaxValue : Math.Min(_streamingThreshold, RemainingAllowance());
         var (raw, complete, _) = await XzBlock.ReadRawBlockBodyAsync(_baseStream, header, info, _checkType,
-            info.HasFilters ? long.MaxValue : _streamingThreshold, async, cancellationToken).ConfigureAwait(false);
+            stopAbove, async, cancellationToken).ConfigureAwait(false);
         if (complete)
+        {
+            _spareWindow = null; // buffered, not streamed: don't hold a large window for later
             return raw;
+        }
         _pendingStream = (header, info, raw); // turned out too large: stream it
         return null;
     }
@@ -484,6 +491,7 @@ public sealed class XzDecompressStream : Stream
             }
 
             // Decompress next block directly into a pooled buffer.
+            _spareWindow = null; // buffered, not streamed: don't hold a large window for later
             XzBlock.ReadBlockBodyToBuffer(_baseStream, header, _checkType,
                 out byte[]? blockBuffer, out int blockLength,
                 out long unpaddedSize, out long uncompressedSize, RemainingAllowance());
@@ -588,7 +596,7 @@ public sealed class XzDecompressStream : Stream
             bool hasBlock = XzBlock.ReadBlockToBuffer(raw, checkType,
                 out byte[]? buffer, out int length,
                 out long unpaddedSize, out long uncompressedSize, maxOutputSize);
-            // ReadRawBlock never returns an index indicator, so hasBlock is always true.
+            // A raw block from ReadRawBlockBodyAsync is never an index indicator, so hasBlock is always true.
             return new XzBlock.BlockBufferResult(hasBlock, buffer, length, unpaddedSize, uncompressedSize);
         }
     }

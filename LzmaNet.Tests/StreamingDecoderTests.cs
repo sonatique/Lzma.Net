@@ -283,6 +283,43 @@ public class StreamingDecoderTests
         await Assert.That(GC.GetAllocatedBytesForCurrentThread() - before).IsLessThan(16L << 20);
     }
 
+    [Test]
+    [Arguments(1)]
+    [Arguments(2)]
+    public async Task UnsizedBlockPastMaxOutputSize_IsNotBufferedPastTheLimit(int threads)
+    {
+        // 8 MiB of noise in one unsized block: about 8 MiB compressed, far above the limit.
+        byte[] data = new byte[8 << 20];
+        new Random(5).NextBytes(data);
+        byte[] xz = Xz("-0 -T1", data);
+        var source = new MemoryStream(xz);
+        var options = new XzDecompressOptions { Threads = threads, MaxOutputSize = 256 * 1024 };
+
+        await Assert.That(() =>
+        {
+            using var dec = new XzDecompressStream(source, options, leaveOpen: true);
+            dec.CopyTo(Stream.Null);
+        }).Throws<LzmaMemoryLimitException>();
+        // Buffering stops once the block's chunks pass the limit, not at the 256 MiB threshold.
+        await Assert.That(source.Position).IsLessThan(1L << 20);
+    }
+
+    [Test]
+    public async Task SmallUnsizedBlock_CompressedDataIsNotCopiedTwice()
+    {
+        byte[] data = new byte[8 << 20];
+        new Random(6).NextBytes(data);
+        byte[] xz = Xz("-0 -T1", data); // one unsized block, about 8 MiB compressed
+
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        using (var dec = new XzDecompressStream(new MemoryStream(xz), threads: 1))
+            dec.CopyTo(Stream.Null);
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        // Measured on net11.0: about 4.7x the compressed size with one copy of the raw
+        // block (MemoryStream growth included), 8.4x when it was copied a second time.
+        await Assert.That(allocated).IsLessThan(6L * xz.Length);
+    }
+
     /// <summary>Pipes <paramref name="zeros"/> zero bytes through `xz -1 -T1` (one block,
     /// no sizes in its header) and decodes xz's stdout as it streams.</summary>
     private static async Task<long> DecodeNativeSingleBlockOfZeros(long zeros, int threads)
