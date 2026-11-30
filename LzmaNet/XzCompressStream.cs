@@ -508,10 +508,12 @@ public sealed class XzCompressStream : Stream
         if (!_disposed)
         {
             _disposed = true;
+            bool finalizeThrew = true;
             try
             {
                 if (_failure == null)
                     await FinalizeAsync(CancellationToken.None).ConfigureAwait(false);
+                finalizeThrew = false;
             }
             finally
             {
@@ -519,7 +521,17 @@ public sealed class XzCompressStream : Stream
                 _encoder?.Dispose();
                 _inputBuffer.Dispose();
                 if (!_leaveOpen)
-                    await _baseStream.DisposeAsync().ConfigureAwait(false);
+                {
+                    try
+                    {
+                        await _baseStream.DisposeAsync().ConfigureAwait(false);
+                    }
+                    catch when (finalizeThrew)
+                    {
+                        // Keep the finalize exception, which names the real cause,
+                        // over the base stream's own failure to flush on dispose.
+                    }
+                }
             }
         }
         GC.SuppressFinalize(this);
@@ -562,10 +574,12 @@ public sealed class XzCompressStream : Stream
             _disposed = true;
             if (disposing)
             {
+                bool finalizeThrew = true;
                 try
                 {
                     if (_failure == null)
                         Finalize_();
+                    finalizeThrew = false;
                 }
                 finally
                 {
@@ -575,7 +589,17 @@ public sealed class XzCompressStream : Stream
                     _encoder?.Dispose();
                     _inputBuffer.Dispose();
                     if (!_leaveOpen)
-                        _baseStream.Dispose();
+                    {
+                        try
+                        {
+                            _baseStream.Dispose();
+                        }
+                        catch when (finalizeThrew)
+                        {
+                            // Keep the finalize exception, which names the real cause,
+                            // over the base stream's own failure to flush on dispose.
+                        }
+                    }
                 }
             }
         }

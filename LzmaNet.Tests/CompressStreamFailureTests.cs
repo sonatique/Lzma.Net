@@ -59,8 +59,11 @@ public class CompressStreamFailureTests
         public override void WriteByte(byte value) { Count(); base.WriteByte(value); }
     }
 
-    /// <summary>A sink that fails every write after the first <paramref name="okWrites"/>.</summary>
-    private sealed class BrokenAfterStream(int okWrites) : MemoryStream
+    /// <summary>
+    /// A sink that fails every write after the first <paramref name="okWrites"/>, and optionally
+    /// fails its own Dispose too (as a FileStream does when it cannot flush its buffer).
+    /// </summary>
+    private sealed class BrokenAfterStream(int okWrites, bool throwOnDispose = false) : MemoryStream
     {
         private int _writes;
         public bool Disposed { get; private set; }
@@ -74,7 +77,13 @@ public class CompressStreamFailureTests
         public override void Write(byte[] buffer, int offset, int count) { Count(); base.Write(buffer, offset, count); }
         public override void Write(ReadOnlySpan<byte> buffer) { Count(); base.Write(buffer.ToArray(), 0, buffer.Length); }
         public override void WriteByte(byte value) { Count(); base.WriteByte(value); }
-        protected override void Dispose(bool disposing) { Disposed = true; base.Dispose(disposing); }
+        protected override void Dispose(bool disposing)
+        {
+            Disposed = true;
+            base.Dispose(disposing);
+            if (throwOnDispose)
+                throw new InvalidOperationException("flush on close failed");
+        }
     }
 
     /// <summary>Cancels <paramref name="cts"/> during its Nth asynchronous write, then honours it.</summary>
@@ -170,6 +179,40 @@ public class CompressStreamFailureTests
 
         await Assert.That(async () => await xz.DisposeAsync()).Throws<IOException>();
         await Assert.That(sink.Disposed).IsTrue();
+    }
+
+    [Test]
+    public async Task Dispose_WhenFinalizationAndBaseDisposeBothFail_ReportsTheFinalizationError()
+    {
+        var sink = new BrokenAfterStream(okWrites: 1, throwOnDispose: true);
+        var xz = new XzCompressStream(sink, new XzCompressOptions { Preset = 0 }, leaveOpen: false);
+        xz.Write(new byte[1000]);
+
+        // The base stream's own failure must not hide the cause.
+        await Assert.That(() => xz.Dispose()).Throws<IOException>().WithMessage("device gone");
+        await Assert.That(sink.Disposed).IsTrue();
+    }
+
+    [Test]
+    public async Task DisposeAsync_WhenFinalizationAndBaseDisposeBothFail_ReportsTheFinalizationError()
+    {
+        var sink = new BrokenAfterStream(okWrites: 1, throwOnDispose: true);
+        var xz = new XzCompressStream(sink, new XzCompressOptions { Preset = 0 }, leaveOpen: false);
+        await xz.WriteAsync(new byte[1000]);
+
+        await Assert.That(async () => await xz.DisposeAsync()).Throws<IOException>().WithMessage("device gone");
+        await Assert.That(sink.Disposed).IsTrue();
+    }
+
+    [Test]
+    public async Task Dispose_WhenOnlyBaseDisposeFails_SurfacesThatError()
+    {
+        var sink = new BrokenAfterStream(okWrites: int.MaxValue, throwOnDispose: true);
+        var xz = new XzCompressStream(sink, new XzCompressOptions { Preset = 0 }, leaveOpen: false);
+        xz.Write(new byte[1000]);
+
+        // Nothing else failed, so the base stream's error is the one to report.
+        await Assert.That(() => xz.Dispose()).Throws<InvalidOperationException>();
     }
 
     [Test]
