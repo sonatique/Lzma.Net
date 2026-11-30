@@ -79,7 +79,8 @@ internal sealed class Lzma2Decoder : IDisposable
 
             if (control == 0x01 || control >= 0xE0)
                 needDictReset = false;
-            else if (needDictReset)
+            else if (needDictReset && (control == 0x02 || control >= 0x80))
+                // Invalid control bytes (0x03-0x7F) fall through to their own error below.
                 throw new LzmaDataErrorException("LZMA2 data does not start with a dictionary reset.");
 
             if (control == 0x01 || control == 0x02)

@@ -229,7 +229,30 @@ public class CoverageTests
         byte[] data = [0x02, 0x00, 0x01, 0x58, 0x59, 0x00];
         byte[] output = new byte[100];
         using var decoder = new Lzma2Decoder(65536);
-        await Assert.That(() => decoder.Decode(data.AsMemory(), output)).Throws<LzmaDataErrorException>();
+        await Assert.That(() => decoder.Decode(data.AsMemory(), output)).Throws<LzmaDataErrorException>()
+            .WithMessage("LZMA2 data does not start with a dictionary reset.");
+    }
+
+    [Test]
+    public async Task Lzma2Decoder_LzmaChunk_NoDictReset_Throws()
+    {
+        // 0xC0: LZMA chunk with new properties and a state reset, but no dictionary reset.
+        byte[] data = [0xC0, 0x00, 0x00, 0x00, 0x05, 0x5D, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        byte[] output = new byte[100];
+        using var decoder = new Lzma2Decoder(65536);
+        await Assert.That(() => decoder.Decode(data.AsMemory(), output)).Throws<LzmaDataErrorException>()
+            .WithMessage("LZMA2 data does not start with a dictionary reset.");
+    }
+
+    [Test]
+    public async Task Lzma2Decoder_InvalidFirstControlByte_ReportsInvalidControl()
+    {
+        // A corrupt first byte is reported as such, not as a missing dictionary reset.
+        byte[] data = [0x05, 0x00, 0x00, 0x00];
+        byte[] output = new byte[100];
+        using var decoder = new Lzma2Decoder(65536);
+        await Assert.That(() => decoder.Decode(data.AsMemory(), output)).Throws<LzmaDataErrorException>()
+            .WithMessage("Invalid LZMA2 control byte: 0x05");
     }
 
     [Test]
