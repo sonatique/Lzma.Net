@@ -76,6 +76,12 @@ internal sealed class XzStreamingBlockDecoder : IDisposable
     public byte[] Window => _window;
     /// <summary>The buffer the ranges returned by <see cref="NextChunk"/> refer to.</summary>
     public byte[] Output => _filtered ?? _window;
+    /// <summary>
+    /// For an unfiltered block, how many of its last decoded bytes <see cref="Window"/>[0, n) still
+    /// holds: once it slides, at least a dictionary, unless the data resets the dictionary.
+    /// 0 for a filtered block, whose window holds the bytes before the filters.
+    /// </summary>
+    public int RetainedOutput => _filters == null ? _pos : 0;
     public long UnpaddedSize { get; private set; }
     public long UncompressedSize => _uncompressed;
 
@@ -121,7 +127,7 @@ internal sealed class XzStreamingBlockDecoder : IDisposable
     /// Decodes the next LZMA2 chunk and returns its decoded (and filtered) bytes as
     /// <see cref="Output"/>[start, start + length), length &gt; 0. Returns length -1 once
     /// the end marker, padding and check have been read and verified. The bytes stay
-    /// valid until the next call.
+    /// valid until the next call, and after it if that call returns -1.
     /// </summary>
     public (int Start, int Length) NextChunk()
         => NextChunkCore(async: false, default).GetAwaiter().GetResult();

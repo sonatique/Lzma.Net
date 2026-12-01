@@ -506,6 +506,15 @@ most recent block is cached). Random-access granularity is the XZ block size, so
 files produced with a small `XzCompressOptions.BlockSize` seek most efficiently.
 Concatenated streams (with padding) are supported. Not thread-safe.
 
+A block is cached whole when both its decoded and its compressed size are at most
+`Array.MaxLength` (2,147,483,591 bytes); its integrity check is verified before any
+of its data is returned. A larger block is decoded forward through a window of about
+twice the dictionary size instead, so memory stays bounded. Its data is returned
+before its check is verified, and corruption is reported by an `LzmaDataErrorException`
+at the end of the block. A seek back within the data the window still holds (at least
+one dictionary; for a BCJ/Delta-filtered block, the current chunk of up to 2 MiB) is
+served from it; a seek further back decodes the block again from its start.
+
 ### Constructor
 
 ```csharp
