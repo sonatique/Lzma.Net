@@ -150,6 +150,16 @@ public class BlockOutputTests
         return (start, length);
     }
 
+    // The header room plus a block within 1 KiB of int.MaxValue overflowed int, and the
+    // negative bound failed the first block's buffer with OverflowException.
+    [Test]
+    public async Task MaxEncodedBlockSize_OfTheLargestBlock_IsPastIt()
+    {
+        long bound = XzBlock.MaxEncodedBlockSize(XzCompressOptions.MaxBlockSize, XzConstants.CheckSha256);
+        await Assert.That(bound).IsGreaterThan(XzCompressOptions.MaxBlockSize);
+        await Assert.That(new XzBlock.BlockOutput((int)Math.Min(64 * 1024, bound)).Buffer.Length).IsEqualTo(64 * 1024);
+    }
+
     [Test]
     public async Task GrowsOnlyAsFarAsTheBlockNeeds_AndKeepsIt()
     {

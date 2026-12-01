@@ -532,7 +532,7 @@ internal static class XzBlock
     internal static long MaxEncodedBlockSize(int uncompressedLength, int checkType)
     {
         long chunks = (uncompressedLength + 4095L) / 4096;
-        return MaxBlockHeaderSize + uncompressedLength + 6 * chunks + 1
+        return MaxBlockHeaderSize + (long)uncompressedLength + 6 * chunks + 1
             + 3 + XzConstants.GetCheckSize(checkType);
     }
 
