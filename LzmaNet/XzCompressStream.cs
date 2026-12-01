@@ -117,6 +117,7 @@ public sealed class XzCompressStream : Stream
             EnsureHeader();
 
             CompactInput();
+            EnsureInputFits(buffer.Length);
             _inputBuffer.Write(buffer);
 
             // Flush blocks when buffer exceeds block size
@@ -203,6 +204,7 @@ public sealed class XzCompressStream : Stream
             await EnsureHeaderAsync(cancellationToken).ConfigureAwait(false);
 
             CompactInput();
+            EnsureInputFits(buffer.Length);
             _inputBuffer.Write(buffer.Span);
 
             if (_threads == 1)
@@ -260,7 +262,7 @@ public sealed class XzCompressStream : Stream
 
         var (unpaddedSize, uncompressedSize) = XzBlock.WriteBlock(
             _baseStream, data, EncoderForBlock(PropsForBlock(len)),
-            _checkType, _filterId, _filterProps);
+            _checkType, _filterId, _filterProps, _blockOutput ??= NewBlockOutput(len));
 
         _indexRecords.Add((unpaddedSize, uncompressedSize));
         ShiftInputBuffer(len);
@@ -276,7 +278,7 @@ public sealed class XzCompressStream : Stream
 
         var (unpaddedSize, uncompressedSize) = await XzBlock.WriteBlockAsync(
             _baseStream, data, EncoderForBlock(PropsForBlock(len)),
-            _checkType, _filterId, _filterProps,
+            _checkType, _filterId, _filterProps, _blockOutput ??= NewBlockOutput(len),
             cancellationToken).ConfigureAwait(false);
 
         _indexRecords.Add((unpaddedSize, uncompressedSize));
@@ -322,6 +324,20 @@ public sealed class XzCompressStream : Stream
         return _encoder;
     }
 
+    // Output buffer for blocks encoded on the caller's thread, reused for every block.
+    private XzBlock.BlockOutput? _blockOutput;
+
+    /// <summary>
+    /// A block output buffer that starts at 64 KiB (less for a smaller block) and grows
+    /// only as far as the blocks written into it need.
+    /// </summary>
+    private XzBlock.BlockOutput NewBlockOutput(int blockLength)
+        => new((int)Math.Min(64 * 1024, XzBlock.MaxEncodedBlockSize(blockLength, _checkType)));
+
+    /// <summary>Capacity of the output buffers held for reuse. Exposed for tests.</summary>
+    internal long OutputBufferBytes
+        => (_blockOutput?.Buffer.Length ?? 0) + _idleSlots.Sum(slot => (long)slot.Output.Buffer.Length);
+
     private void ReportProgress(long uncompressedBytes)
     {
         _totalUncompressed += uncompressedBytes;
@@ -335,6 +351,23 @@ public sealed class XzCompressStream : Stream
     private int _inputStart;
 
     private int PendingInput => (int)_inputBuffer.Length - _inputStart;
+
+    /// <summary>The longest the input buffer can grow; tests lower it.</summary>
+    internal int MaxInputBuffer { get; init; } = Portable.ArrayMaxLength;
+
+    /// <summary>
+    /// The input buffer holds the pending input plus the whole write, in one array. A write
+    /// that would take it past the longest array is valid input this implementation cannot
+    /// buffer: say so, instead of the MemoryStream's "Stream was too long" (or an
+    /// OutOfMemoryException just below int.MaxValue). Called after CompactInput.
+    /// </summary>
+    private void EnsureInputFits(int count)
+    {
+        if ((long)PendingInput + count > MaxInputBuffer)
+            throw new LzmaException(
+                $"This write is too large for this implementation: the pending input and the write " +
+                $"would exceed the longest array ({MaxInputBuffer:N0} bytes). Use smaller writes or a smaller BlockSize.");
+    }
 
     private void ShiftInputBuffer(int consumed)
     {
@@ -368,34 +401,50 @@ public sealed class XzCompressStream : Stream
     // reached, the OLDEST block is awaited and written out while the newer
     // ones keep encoding, so writing overlaps encoding and blocks stream out
     // in order. Output is byte-identical to single-threaded compression.
+    //
+    // A block takes a slot (an encoder and an output buffer) and gives it back
+    // once the block is written, so at most _threads slots exist and later blocks
+    // reuse them: a new encoder rents and fills MiBs of match-finder tables, and
+    // the buffer keeps what it grew to. Only the caller's thread takes and returns
+    // slots.
 
     private readonly List<Task<EncodedBlock>> _inFlight = new();
 
+    private readonly Stack<(Lzma2Encoder Encoder, XzBlock.BlockOutput Output)> _idleSlots = new();
+
+    /// <summary>Slots in existence (each block in flight holds one). Exposed for tests.</summary>
+    internal int SlotCount => _idleSlots.Count + _inFlight.Count;
+
     private readonly record struct EncodedBlock(
-        MemoryStream Data, long UnpaddedSize, long UncompressedSize);
+        Lzma2Encoder Encoder, XzBlock.BlockOutput Output, int Start, int Length,
+        long UnpaddedSize, long UncompressedSize);
 
     private Task<EncodedBlock> StartBlockEncode()
     {
         int len = Math.Min(PendingInput, _blockSize);
+        // Only whole blocks come here (the final partial one goes through FlushBlock),
+        // so every slot's encoder has the right dictionary.
+        System.Diagnostics.Debug.Assert(len == _blockSize);
         byte[] rented = System.Buffers.ArrayPool<byte>.Shared.Rent(len);
         _inputBuffer.GetBuffer().AsSpan(_inputStart, len).CopyTo(rented);
         ShiftInputBuffer(len);
 
-        var props = PropsForBlock(len);
+        var (encoder, output) = _idleSlots.Count > 0
+            ? _idleSlots.Pop()
+            : (new Lzma2Encoder(PropsForBlock(len)), NewBlockOutput(len));
         int checkType = _checkType;
         ulong filterId = _filterId;
         byte[]? filterProps = _filterProps;
 
         return Task.Run(() =>
         {
+            // If the encode throws, the slot is dropped with the task: the encoder may have
+            // stopped mid-block, so it is never reused.
             try
             {
-                using var encoder = new Lzma2Encoder(props);
-                var blockStream = new MemoryStream();
-                var (unpaddedSize, uncompressedSize) = XzBlock.WriteBlock(
-                    blockStream, rented.AsMemory(0, len), encoder, checkType,
-                    filterId, filterProps);
-                return new EncodedBlock(blockStream, unpaddedSize, uncompressedSize);
+                var (start, length, unpaddedSize) = XzBlock.EncodeBlock(
+                    rented.AsMemory(0, len), encoder, checkType, filterId, filterProps, output);
+                return new EncodedBlock(encoder, output, start, length, unpaddedSize, len);
             }
             finally
             {
@@ -423,8 +472,8 @@ public sealed class XzCompressStream : Stream
         Task<EncodedBlock> task = _inFlight[0];
         _inFlight.RemoveAt(0);
         EncodedBlock block = task.GetAwaiter().GetResult();
-        using MemoryStream data = block.Data;
-        _baseStream.Write(data.GetBuffer(), 0, (int)data.Length);
+        _baseStream.Write(block.Output.Buffer, block.Start, block.Length);
+        _idleSlots.Push((block.Encoder, block.Output)); // only once written: a failed write drops the slot
         _indexRecords.Add((block.UnpaddedSize, block.UncompressedSize));
         ReportProgress(block.UncompressedSize);
     }
@@ -434,9 +483,9 @@ public sealed class XzCompressStream : Stream
         Task<EncodedBlock> task = _inFlight[0];
         _inFlight.RemoveAt(0);
         EncodedBlock block = await task.ConfigureAwait(false);
-        using MemoryStream data = block.Data;
-        await _baseStream.WriteAsync(data.GetBuffer().AsMemory(0, (int)data.Length),
+        await _baseStream.WriteAsync(block.Output.Buffer.AsMemory(block.Start, block.Length),
             cancellationToken).ConfigureAwait(false);
+        _idleSlots.Push((block.Encoder, block.Output)); // only once written: a failed write drops the slot
         _indexRecords.Add((block.UnpaddedSize, block.UncompressedSize));
         ReportProgress(block.UncompressedSize);
     }
@@ -522,7 +571,8 @@ public sealed class XzCompressStream : Stream
             finally
             {
                 await AbandonInFlightAsync().ConfigureAwait(false);
-                _encoder?.Dispose();
+                DisposeEncoders();
+                _blockOutput = null;
                 _inputBuffer.Dispose();
                 if (!_leaveOpen)
                 {
@@ -542,8 +592,8 @@ public sealed class XzCompressStream : Stream
     }
 
     /// <summary>
-    /// Waits for encodes still in flight after a failure and drops their output,
-    /// so no worker outlives the stream.
+    /// Waits for encodes still in flight after a failure and drops their slots, so no
+    /// worker outlives the stream.
     /// </summary>
     private void AbandonInFlight()
     {
@@ -551,7 +601,7 @@ public sealed class XzCompressStream : Stream
         {
             try
             {
-                task.GetAwaiter().GetResult().Data.Dispose();
+                task.GetAwaiter().GetResult();
             }
             catch
             {
@@ -559,6 +609,24 @@ public sealed class XzCompressStream : Stream
             }
         }
         _inFlight.Clear();
+    }
+
+    /// <summary>
+    /// Returns one encoder's match-finder tables to ArrayPool.Shared, for a following stream
+    /// to reuse (the single-threaded encoder if there is one, else an idle slot's), and leaves
+    /// the others to the GC. A second return from this thread pushes the first into the pool's
+    /// shared partitions, where it outlives the stream; returning every slot's kept up to
+    /// Threads encoders' tables there, GBs at the high presets. An encoder holds only managed
+    /// arrays, so dropping one without Dispose leaks nothing: its tables are simply never
+    /// returned to the pool.
+    /// </summary>
+    private void DisposeEncoders()
+    {
+        if (_encoder != null)
+            _encoder.Dispose();
+        else if (_idleSlots.Count > 0)
+            _idleSlots.Peek().Encoder.Dispose();
+        _idleSlots.Clear();
     }
 
     /// <inheritdoc cref="AbandonInFlight"/>
@@ -569,7 +637,7 @@ public sealed class XzCompressStream : Stream
         {
             try
             {
-                (await task.ConfigureAwait(false)).Data.Dispose();
+                await task.ConfigureAwait(false);
             }
             catch
             {
@@ -608,7 +676,8 @@ public sealed class XzCompressStream : Stream
                     // Release the base stream even when finalizing failed, so the
                     // caller can delete the partial output.
                     AbandonInFlight();
-                    _encoder?.Dispose();
+                    DisposeEncoders();
+                    _blockOutput = null;
                     _inputBuffer.Dispose();
                     if (!_leaveOpen)
                     {
