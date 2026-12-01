@@ -37,7 +37,9 @@ public class CompressMemoryTests
         AllocatedWhileCompressing(head, options); // JIT, ArrayPool
 
         // 5.8.4.5: 1.06 MB per block at preset 1 and 3.37 MB at preset 6 (a new encoder
-        // and two doubling MemoryStreams per block). Now near zero.
+        // and two doubling MemoryStreams per block). Now about 96 KB, however the thread pool
+        // schedules the encodes: encoders and input copies are rented and returned on the
+        // caller's thread, so each stream finds what the previous one returned.
         long perBlock = (AllocatedWhileCompressing(data, options) - AllocatedWhileCompressing(head, options)) / 40;
         await Assert.That(perBlock).IsLessThan(Block);
     }
