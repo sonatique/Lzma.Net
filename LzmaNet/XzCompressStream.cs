@@ -117,25 +117,31 @@ public sealed class XzCompressStream : Stream
             EnsureHeader();
 
             CompactInput();
-            EnsureInputFits(buffer.Length);
-            _inputBuffer.Write(buffer);
+            // Appended up to the next block boundary at a time, with blocks cut in between,
+            // so the input buffer never holds more than one block, however large the write.
+            while (!buffer.IsEmpty)
+            {
+                int take = Math.Min(buffer.Length, Math.Max(_blockSize - PendingInput, 0));
+                _inputBuffer.Write(buffer.Slice(0, take));
+                buffer = buffer.Slice(take);
 
-            // Flush blocks when buffer exceeds block size
-            if (_threads == 1)
-            {
-                while (PendingInput >= _blockSize)
+                // Flush blocks when buffer exceeds block size
+                if (_threads == 1)
                 {
-                    FlushBlock();
+                    while (PendingInput >= _blockSize)
+                    {
+                        FlushBlock();
+                    }
                 }
-            }
-            else
-            {
-                // Pipeline: start encoding each block as soon as it is complete;
-                // the in-flight bound blocks on (and writes out) the oldest block,
-                // overlapping writing with encoding.
-                while (PendingInput >= _blockSize)
+                else
                 {
-                    EnqueueBlock();
+                    // Pipeline: start encoding each block as soon as it is complete;
+                    // the in-flight bound blocks on (and writes out) the oldest block,
+                    // overlapping writing with encoding.
+                    while (PendingInput >= _blockSize)
+                    {
+                        EnqueueBlock();
+                    }
                 }
             }
         }
@@ -204,21 +210,26 @@ public sealed class XzCompressStream : Stream
             await EnsureHeaderAsync(cancellationToken).ConfigureAwait(false);
 
             CompactInput();
-            EnsureInputFits(buffer.Length);
-            _inputBuffer.Write(buffer.Span);
+            // A block at a time, as in Write.
+            while (!buffer.IsEmpty)
+            {
+                int take = Math.Min(buffer.Length, Math.Max(_blockSize - PendingInput, 0));
+                _inputBuffer.Write(buffer.Span.Slice(0, take));
+                buffer = buffer.Slice(take);
 
-            if (_threads == 1)
-            {
-                while (PendingInput >= _blockSize)
+                if (_threads == 1)
                 {
-                    await FlushBlockAsync(cancellationToken).ConfigureAwait(false);
+                    while (PendingInput >= _blockSize)
+                    {
+                        await FlushBlockAsync(cancellationToken).ConfigureAwait(false);
+                    }
                 }
-            }
-            else
-            {
-                while (PendingInput >= _blockSize)
+                else
                 {
-                    await EnqueueBlockAsync(cancellationToken).ConfigureAwait(false);
+                    while (PendingInput >= _blockSize)
+                    {
+                        await EnqueueBlockAsync(cancellationToken).ConfigureAwait(false);
+                    }
                 }
             }
         }
@@ -353,22 +364,8 @@ public sealed class XzCompressStream : Stream
 
     private int PendingInput => (int)_inputBuffer.Length - _inputStart;
 
-    /// <summary>The longest the input buffer can grow; tests lower it.</summary>
-    internal int MaxInputBuffer { get; init; } = Portable.ArrayMaxLength;
-
-    /// <summary>
-    /// The input buffer holds the pending input plus the whole write, in one array. A write
-    /// that would take it past the longest array is valid input this implementation cannot
-    /// buffer: say so, instead of the MemoryStream's "Stream was too long" (or an
-    /// OutOfMemoryException just below int.MaxValue). Called after CompactInput.
-    /// </summary>
-    private void EnsureInputFits(int count)
-    {
-        if ((long)PendingInput + count > MaxInputBuffer)
-            throw new LzmaException(
-                $"This write is too large for this implementation: the pending input and the write " +
-                $"would exceed the longest array ({MaxInputBuffer:N0} bytes). Use smaller writes or a smaller BlockSize.");
-    }
+    /// <summary>Capacity of the input buffer. Exposed for tests.</summary>
+    internal int InputBufferCapacity => _inputBuffer.Capacity;
 
     private void ShiftInputBuffer(int consumed)
     {

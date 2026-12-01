@@ -100,9 +100,7 @@ public sealed class XzCompressOptions
     /// <summary>
     /// Largest <see cref="BlockSize"/>: the longest array the runtime allows (2,147,483,591
     /// bytes on .NET), since a block's input is buffered in one array until the block is full.
-    /// That array also holds the rest of the write that completes the block, so near this size
-    /// the writes must be small: a write that would take the buffered input past this length
-    /// throws <see cref="LzmaException"/>.
+    /// Writes of any size are taken a block at a time.
     /// </summary>
     public static int MaxBlockSize => Portable.ArrayMaxLength;
 

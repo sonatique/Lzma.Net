@@ -203,29 +203,59 @@ public class BlockOutputTests
         new XzCompressOptions { BlockSize = XzCompressOptions.MaxBlockSize }.Validate();
     }
 
+    // A write is taken a block at a time: appended whole, a large write after a partial
+    // block could overflow the input buffer, and a one-shot Compress copied all its input.
     [Test]
+    [Arguments(1, false)]
+    [Arguments(1, true)]
+    [Arguments(2, false)]
+    [Arguments(2, true)]
+    public async Task ALargeWrite_BuffersAtMostABlock(int threads, bool async)
+    {
+        using var xz = new XzCompressStream(Stream.Null,
+            new XzCompressOptions { Preset = 0, BlockSize = 64 * 1024, Threads = threads });
+        xz.Write(new byte[100]);
+        if (async)
+            await xz.WriteAsync(new byte[4 << 20]);
+        else
+            xz.Write(new byte[4 << 20]);
+        await Assert.That(xz.InputBufferCapacity).IsLessThanOrEqualTo(64 * 1024);
+    }
+
+    // Explicit: about 2 GiB of input. Appended whole after a partial block, this write took
+    // the input buffer past the longest array (an OutOfMemoryException on 5.8.4.5).
+    [Test, Explicit]
     [Arguments(false)]
     [Arguments(true)]
-    public async Task AWriteThatOverflowsTheInputBuffer_ThrowsLzmaException(bool async)
+    public async Task AWriteOfNearly2GiB_AfterAPartialBlock_Compresses(bool async)
     {
-        // 64 KiB stands in for the longest array, so the test needs no 2 GiB of input. The
-        // MemoryStream would throw "Stream was too long" (an IOException) there instead.
-        var sink = new MemoryStream();
-        var xz = new XzCompressStream(sink, new XzCompressOptions { Preset = 0, BlockSize = 1 << 20 }, leaveOpen: true)
+        int size = XzCompressOptions.MaxBlockSize - 50;
+        using var output = new MemoryStream();
+        using (var xz = new XzCompressStream(output, new XzCompressOptions { Preset = 0 }, leaveOpen: true))
         {
-            MaxInputBuffer = 64 * 1024,
-        };
-        xz.Write(new byte[40_000]);
-        if (async)
-            await Assert.That(async () => await xz.WriteAsync(new byte[40_000]))
-                .ThrowsExactly<LzmaException>().WithMessageContaining("too large for this implementation");
-        else
-            await Assert.That(() => xz.Write(new byte[40_000]))
-                .ThrowsExactly<LzmaException>().WithMessageContaining("too large for this implementation");
+            if (async)
+            {
+                await xz.WriteAsync(new byte[100]);
+                await xz.WriteAsync(new byte[size]);
+            }
+            else
+            {
+                xz.Write(new byte[100]);
+                xz.Write(new byte[size]);
+            }
+        }
 
-        // Like any failed write, it leaves the output unsealed.
-        xz.Dispose();
-        await Assert.That(() => XzCompressor.Decompress(sink.ToArray())).Throws<LzmaException>();
+        output.Position = 0;
+        using var decoded = new XzDecompressStream(output);
+        byte[] chunk = new byte[1 << 20];
+        long total = 0;
+        int n;
+        while ((n = decoded.Read(chunk, 0, chunk.Length)) > 0)
+        {
+            await Assert.That(chunk.AsSpan(0, n).IndexOfAnyExcept((byte)0)).IsEqualTo(-1);
+            total += n;
+        }
+        await Assert.That(total).IsEqualTo(100L + size);
     }
 
     [Test]

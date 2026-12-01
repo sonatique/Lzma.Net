@@ -426,7 +426,7 @@ When `null` and the full input size is known up front (one-shot `XzCompressor.Co
 public int? BlockSize { get; set; } = null;
 ```
 
-XZ block size in bytes. Must be between 4096 (4 KB) and `XzCompressOptions.MaxBlockSize`, the longest array the runtime allows (2,147,483,591 bytes on .NET), because a block's input is buffered in one array until the block is full. That array also holds the rest of the write that completes the block, so near the maximum the writes must be small: a write that would take the buffered input past `MaxBlockSize` throws `LzmaException`. When `null`, defaults to `max(dictionarySize × 2, 1 MB)`. Smaller blocks reduce peak memory and enable parallel decompression and fine-grained random access (`XzSeekableStream`); larger blocks can improve compression ratio.
+XZ block size in bytes. Must be between 4096 (4 KB) and `XzCompressOptions.MaxBlockSize`, the longest array the runtime allows (2,147,483,591 bytes on .NET), because a block's input is buffered in one array until the block is full. Writes of any size are taken a block at a time. When `null`, defaults to `max(dictionarySize × 2, 1 MB)`. Smaller blocks reduce peak memory and enable parallel decompression and fine-grained random access (`XzSeekableStream`); larger blocks can improve compression ratio.
 
 ---
 
