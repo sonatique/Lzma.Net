@@ -194,7 +194,7 @@ public sealed class XzSeekableStream : Stream
         _baseStream.Position = entry.CompressedOffset;
         if (!XzBlock.ReadBlockToBuffer(_baseStream, entry.CheckType,
                 out byte[]? buffer, out int length,
-                out _, out long uncompressedSize, _maxBlockOutputSize))
+                out _, out long uncompressedSize, _maxBlockOutputSize, entry.UncompressedSize))
         {
             throw new LzmaDataErrorException("Expected an XZ block, found the index indicator.");
         }

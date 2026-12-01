@@ -32,6 +32,7 @@ namespace LzmaNet.Xz;
 /// </remarks>
 internal sealed class XzStreamingBlockDecoder : IDisposable
 {
+    private const string DictionaryTooLarge = "XZ dictionary is too large for this decoder.";
     private const int MaxChunkUncompressed = 1 << 21;
     private const int InitialWindow = 1 << 20;
     // No filter leaves 16 bytes or more unfiltered (IA-64's 16-byte bundle is the largest unit).
@@ -106,6 +107,11 @@ internal sealed class XzStreamingBlockDecoder : IDisposable
             cap = Math.Min(cap, info.UncompressedSize + 16);
         cap = Math.Min(cap, Math.Min(maxOutput, long.MaxValue - 16) + 16);
         _windowCap = (int)Math.Min(cap, Portable.ArrayMaxLength);
+        // A block larger than the window slides it, keeping a dictionary of history and
+        // room for a chunk. A dictionary too large for that (2 GiB and more) fails before
+        // any output when the block declares its size; an unsized block fails in MakeRoom.
+        if (info.UncompressedSize > _windowCap && (long)_dictSize + 15 + MaxChunkUncompressed > _windowCap)
+            throw new LzmaException(DictionaryTooLarge);
         _window = spareWindow ?? new byte[Math.Min(_windowCap, InitialWindow)];
         if (info.Filters.Length > 0)
         {
@@ -315,7 +321,7 @@ internal sealed class XzStreamingBlockDecoder : IDisposable
         int drop = (history - Math.Min(history, _dictSize)) & ~15;
         int keep = history - drop;
         if ((long)keep + size > _window.Length)
-            throw new LzmaMemoryLimitException("XZ dictionary is too large for this decoder.");
+            throw new LzmaException(DictionaryTooLarge);
         Buffer.BlockCopy(_window, _pos - keep, _window, 0, keep);
         _dictStart = 0;
         _pos = keep;
