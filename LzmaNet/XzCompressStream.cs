@@ -515,7 +515,13 @@ public sealed class XzCompressStream : Stream
     /// Runs the block encodes of the multi-threaded pipeline. Tests replace it to hold
     /// encodes in flight.
     /// </summary>
-    internal TaskScheduler EncodeScheduler { get; init; } = TaskScheduler.Default;
+    internal TaskScheduler EncodeScheduler
+    {
+        get => _encodeScheduler;
+        init => _encodeScheduler = value ?? throw new ArgumentNullException(nameof(value));
+    }
+
+    private readonly TaskScheduler _encodeScheduler = TaskScheduler.Default;
 
     // Task.Run, on EncodeScheduler.
     private Task<EncodedBlock> StartEncode(Func<EncodedBlock> encode)

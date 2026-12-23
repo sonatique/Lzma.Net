@@ -265,6 +265,10 @@ public class CompressStreamFailureTests
             EncodeScheduler = encodes,
         };
 
+        // A Write or DisposeAsync that blocks on blocks 2-4 would wait for the release below;
+        // the timer releases them anyway, so such a regression fails instead of hanging.
+        using var timeout = new Timer(_ => encodes.Release(), null, 10_000, Timeout.Infinite);
+
         // Enqueuing block 5 writes block 1, which fails while blocks 2-4 are held.
         // A sync Write, and no await before DisposeAsync: the failure must not wait
         // for a thread-pool continuation queued behind those encodes on a busy runner.
@@ -278,9 +282,6 @@ public class CompressStreamFailureTests
             writeError = e;
         }
 
-        // A DisposeAsync that blocks on blocks 2-4 would wait for the release below; the
-        // timer releases them anyway, so such a regression fails instead of hanging.
-        using var timeout = new Timer(_ => encodes.Release(), null, 10_000, Timeout.Infinite);
         ValueTask dispose = xz.DisposeAsync();
         // Used to wait for blocks 2-4 synchronously, blocking the calling thread.
         bool completedSynchronously = dispose.IsCompleted;
