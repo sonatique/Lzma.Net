@@ -46,14 +46,15 @@ public sealed class XzDecompressStream : Stream
     private readonly List<(long unpaddedSize, long uncompressedSize)> _blockRecords = new();
     // Parallel mode: blocks being decoded on the thread pool, in stream order.
     private readonly Queue<Task<XzBlock.BlockBufferResult>> _inFlight = new();
-    // Blocks without filters that are unsized, or that decode to more than this,
+    // Blocks that are unsized, or that decode to more than this,
     // are decoded chunk by chunk through a dictionary-sized window (serially)
     // instead of into one buffer. Unsized blocks up to this size still decode in
     // parallel in multi-threaded mode.
     private readonly long _streamingThreshold;
     private XzStreamingBlockDecoder? _streaming;
     private byte[]? _spareWindow;           // the last streamed block's window, reused
-    private bool _blockBufferPooled = true; // false while _blockBuffer is the streaming window
+    private byte[]? _spareFiltered;         // the last streamed block's filter output, reused
+    private bool _blockBufferPooled = true; // false while _blockBuffer is the streaming decoder's output buffer
     // Parallel mode: a block to stream once the blocks before it are handed out.
     // Prefix holds its bytes already read (positioned at the first unread one), or is null.
     private (byte[] Header, XzBlock.BlockHeaderInfo Info, MemoryStream? Prefix)? _pendingStream;
@@ -70,21 +71,19 @@ public sealed class XzDecompressStream : Stream
     private async ValueTask<MemoryStream?> ReadRawBlockOrPendAsync(byte[] header, XzBlock.BlockHeaderInfo info,
         bool async, CancellationToken cancellationToken)
     {
-        if (!info.HasFilters
-            && (info.UncompressedSize > _streamingThreshold || info.CompressedSize > _streamingThreshold))
+        if (info.UncompressedSize > _streamingThreshold || info.CompressedSize > _streamingThreshold)
         {
             _pendingStream = (header, info, null);
             return null;
         }
         // Stop buffering at the output limit too: a block past it fails in the
         // streaming decoder once it reaches the limit, without buffering the rest.
-        // (Filtered blocks cannot be streamed, so they are always buffered whole.)
-        long stopAbove = info.HasFilters ? long.MaxValue : Math.Min(_streamingThreshold, RemainingAllowance());
+        long stopAbove = Math.Min(_streamingThreshold, RemainingAllowance());
         var (raw, complete, _) = await XzBlock.ReadRawBlockBodyAsync(_baseStream, header, info, _checkType,
             stopAbove, async, cancellationToken).ConfigureAwait(false);
         if (complete)
         {
-            _spareWindow = null; // buffered, not streamed: don't hold a large window for later
+            _spareWindow = _spareFiltered = null; // buffered, not streamed: don't hold a large window for later
             return raw;
         }
         _pendingStream = (header, info, raw); // turned out too large: stream it
@@ -109,8 +108,8 @@ public sealed class XzDecompressStream : Stream
     {
         Stream input = prefix == null ? _baseStream : new PrefixedStream(prefix, _baseStream);
         _streaming = new XzStreamingBlockDecoder(input, header.Length, info, _checkType,
-            RemainingAllowance(), _spareWindow);
-        _spareWindow = null;
+            RemainingAllowance(), _spareWindow, _spareFiltered);
+        _spareWindow = _spareFiltered = null;
     }
 
     /// <summary>Hands out the next chunk of the streamed block, or finishes the block.</summary>
@@ -122,7 +121,7 @@ public sealed class XzDecompressStream : Stream
         if (length >= 0)
         {
             AddProduced(length);
-            _blockBuffer = _streaming.Window;
+            _blockBuffer = _streaming.Output;
             _blockBufferPooled = false;
             _blockBufferPos = start;
             _blockBufferLen = start + length;
@@ -137,7 +136,10 @@ public sealed class XzDecompressStream : Stream
         if (_streaming != null)
         {
             if (keepWindow)
+            {
                 _spareWindow = _streaming.Window;
+                _spareFiltered = _streaming.FilteredBuffer;
+            }
             _streaming.Dispose();
             _streaming = null;
         }
@@ -475,7 +477,7 @@ public sealed class XzDecompressStream : Stream
             }
             var info = XzBlock.ParseBlockHeader(header);
             if (info.CompressedSize < 0 || info.UncompressedSize < 0
-                || (!info.HasFilters && (info.CompressedSize > _streamingThreshold || info.UncompressedSize > _streamingThreshold)))
+                || info.CompressedSize > _streamingThreshold || info.UncompressedSize > _streamingThreshold)
             {
                 // Missing sizes or a large block: buffer it up to the threshold, else stream it.
                 MemoryStream? raw = ReadRawBlockOrPendAsync(header, info, async: false, default).GetAwaiter().GetResult();
@@ -491,7 +493,7 @@ public sealed class XzDecompressStream : Stream
             }
 
             // Decompress next block directly into a pooled buffer.
-            _spareWindow = null; // buffered, not streamed: don't hold a large window for later
+            _spareWindow = _spareFiltered = null; // buffered, not streamed: don't hold a large window for later
             XzBlock.ReadBlockBodyToBuffer(_baseStream, header, _checkType,
                 out byte[]? blockBuffer, out int blockLength,
                 out long unpaddedSize, out long uncompressedSize, RemainingAllowance());
@@ -882,7 +884,7 @@ public sealed class XzDecompressStream : Stream
             {
                 ReleaseBlockBuffer();
                 EndStreaming(keepWindow: false);
-                _spareWindow = null;
+                _spareWindow = _spareFiltered = null;
                 DrainInFlight();
                 if (!_leaveOpen)
                     _baseStream.Dispose();
