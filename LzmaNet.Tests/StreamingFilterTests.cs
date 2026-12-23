@@ -322,7 +322,7 @@ public class StreamingFilterTests
         await Assert.That(bad).IsEmpty();
     }
 
-    [Test]
+    [Test, NotInParallel] // measures the whole process's allocations
     [Arguments(1, "-T1")]          // unsized block
     [Arguments(2, "-T1")]
     [Arguments(1, "-T2 --block-size=8MiB")] // sized block
@@ -338,11 +338,13 @@ public class StreamingFilterTests
         using var dec = new XzDecompressStream(source, options);
 
         byte[] first = new byte[1];
-        long before = GC.GetAllocatedBytesForCurrentThread();
+        // Every thread's: with threads: 2 a block may be buffered or decoded by a worker.
+        long before = GC.GetTotalAllocatedBytes(precise: true);
         await Assert.That(dec.Read(first, 0, 1)).IsEqualTo(1);
+        long allocated = GC.GetTotalAllocatedBytes(precise: true) - before;
         // The first byte comes out after a chunk past the threshold, not after the whole block.
         await Assert.That(source.Position).IsLessThan(3L << 20);
-        await Assert.That(GC.GetAllocatedBytesForCurrentThread() - before).IsLessThan(16L << 20);
+        await Assert.That(allocated).IsLessThan(16L << 20);
 
         using var rest = new MemoryStream();
         rest.Write(first);
