@@ -60,8 +60,7 @@ internal sealed class BinaryTreeMatchFinder : SlidingWindowMatchFinder
         // which binds first when the window is not a power of two.
         _maxMatchDelta = Math.Min(_windowSize, _cyclicBufferSize - 1);
 
-        _son = ArrayPool<int>.Shared.Rent(2 * _cyclicBufferSize);
-        Portable.Fill(_son, -1, 0, 2 * _cyclicBufferSize);
+        _son = ArrayPool<int>.Shared.Rent(2 * _cyclicBufferSize); // cleared by the base on first use
     }
 
     protected override void RebasePositions(int delta)

@@ -58,6 +58,14 @@ internal abstract class SlidingWindowMatchFinder : IMatchFinder
 
     private bool _disposed;
 
+    /// <summary>
+    /// The rented tables hold garbage until the first <see cref="Reset"/> or
+    /// <see cref="SetInput"/> clears them. The constructor leaves that to the thread that
+    /// encodes: XzCompressStream builds its encoders on the caller's thread, and an encoder
+    /// resets the finder before its first block anyway, so clearing here did the work twice.
+    /// </summary>
+    private bool _tablesCleared;
+
     protected SlidingWindowMatchFinder(int dictSize, int matchMaxLen, int cutValue, int hashBits)
     {
         _windowSize = Math.Max(dictSize, 2);
@@ -69,7 +77,6 @@ internal abstract class SlidingWindowMatchFinder : IMatchFinder
         _hashMask = (1 << hashBits) - 1;
         int hashSize = LzHash.TableSize(_hashMask);
         _hash = ArrayPool<int>.Shared.Rent(hashSize);
-        Portable.Fill(_hash, -1, 0, hashSize);
 
         // Sized so a full cyclic span can accumulate behind the window before the
         // buffer fills, which is what guarantees a cyclic-multiple slide is
@@ -100,6 +107,8 @@ internal abstract class SlidingWindowMatchFinder : IMatchFinder
 
     public void SetInput(ReadOnlySpan<byte> data)
     {
+        if (!_tablesCleared)
+            ClearTables();
         EnsureCapacity(data.Length);
         data.CopyTo(_buffer.AsSpan(_streamPos));
         _streamPos += data.Length;
@@ -127,8 +136,13 @@ internal abstract class SlidingWindowMatchFinder : IMatchFinder
         if (_streamPos > _bufferSize - incoming - _matchMaxLen)
         {
             // More data than the window needs at once (a one-shot encode of an
-            // input larger than the dictionary) — grow instead of sliding.
-            int newSize = Math.Max(_streamPos + incoming + _matchMaxLen + 4096, _bufferSize * 2);
+            // input larger than the dictionary) — grow instead of sliding. Sized in
+            // long: near the largest array these sums overflowed int.
+            long needed = (long)_streamPos + incoming + _matchMaxLen;
+            if (needed > Portable.ArrayMaxLength)
+                throw new LzmaException(
+                    $"The match finder needs {needed:N0} bytes, more than one array can hold. Use a smaller block.");
+            int newSize = (int)Math.Min(Math.Max(needed + 4096, 2L * _bufferSize), Portable.ArrayMaxLength);
             byte[] bigger = ArrayPool<byte>.Shared.Rent(newSize);
             Buffer.BlockCopy(_buffer, 0, bigger, 0, _streamPos);
             ArrayPool<byte>.Shared.Return(_buffer);
@@ -170,8 +184,14 @@ internal abstract class SlidingWindowMatchFinder : IMatchFinder
         _pos = 0;
         _streamPos = 0;
         _hashUpdatedAtPos = false;
+        ClearTables();
+    }
+
+    private void ClearTables()
+    {
         Portable.Fill(_hash, -1, 0, LzHash.TableSize(_hashMask));
         ClearPositions();
+        _tablesCleared = true;
     }
 
     public abstract int FindMatches(Span<int> distances, Span<int> lengths, int maxMatches);
