@@ -539,8 +539,8 @@ internal static class XzBlock
     /// <summary>
     /// The output buffer of a block, written as a stream. It grows by doubling as the
     /// encoder needs it, never past the block's <see cref="MaxEncodedBlockSize"/> or the
-    /// longest array, and keeps what it grew to for the next block, so a block that
-    /// compresses well never holds its worst case. (A MemoryStream subclass would copy
+    /// longest array, and keeps what it grew to for the next block (see
+    /// <see cref="TrimAfterBlock"/>), so a block that compresses well never holds its worst case. (A MemoryStream subclass would copy
     /// every span write twice: MemoryStream routes derived types through Stream's
     /// array fallback.)
     /// </summary>
@@ -563,6 +563,19 @@ internal static class XzBlock
             Reserve(MaxBlockHeaderSize);
             _length = MaxBlockHeaderSize;
         }
+
+        /// <summary>
+        /// Called once a block is written: lets go of a buffer the block used less than a
+        /// quarter of, so one block that compressed badly does not pin its size for the life
+        /// of the stream. Blocks of similar size keep reusing the same buffer.
+        /// </summary>
+        internal void TrimAfterBlock()
+        {
+            if (Buffer.Length > TrimFloor && _length < Buffer.Length / 4)
+                Buffer = new byte[Math.Max(TrimFloor, _length)];
+        }
+
+        private const int TrimFloor = 64 * 1024;
 
         private void Reserve(int count)
         {

@@ -44,6 +44,65 @@ public class CompressMemoryTests
         await Assert.That(perBlock).IsLessThan(Block);
     }
 
+    private static async Task<long> AllocatedWhileCompressingAsync(byte[] data, XzCompressOptions options)
+    {
+        long before = GC.GetTotalAllocatedBytes(precise: true);
+        await using (var xz = new XzCompressStream(Stream.Null, options))
+        {
+            for (int pos = 0; pos < data.Length; pos += 65536)
+                await xz.WriteAsync(data.AsMemory(pos, Math.Min(65536, data.Length - pos)));
+        }
+        return GC.GetTotalAllocatedBytes(precise: true) - before;
+    }
+
+    [Test]
+    [Arguments(1)]
+    [Arguments(6)]
+    public async Task MultiThreadedAsync_AllocatesLessPerBlockThanTheBlock(int preset)
+    {
+        byte[] data = CompressOutputPinTests.Data(48 * Block, 7);
+        byte[] head = data.AsSpan(0, 8 * Block).ToArray();
+        var options = new XzCompressOptions { Preset = preset, Threads = 4, BlockSize = Block };
+        await AllocatedWhileCompressingAsync(head, options);
+
+        long perBlock = (await AllocatedWhileCompressingAsync(data, options)
+            - await AllocatedWhileCompressingAsync(head, options)) / 40;
+        await Assert.That(perBlock).IsLessThan(Block);
+    }
+
+    // The final partial block is encoded on the caller's thread. It used to build one more
+    // encoder (over 2 MB of parser arrays alone) while every slot was still held.
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task MultiThreaded_TheFinalPartialBlock_ReusesASlot(bool async)
+    {
+        byte[] data = CompressOutputPinTests.Data(8 * Block + 5000, 7);
+        byte[] whole = data.AsSpan(0, 8 * Block).ToArray();
+        // An explicit dictionary, so the short block needs no smaller encoder.
+        var options = new XzCompressOptions { Preset = 6, Threads = 4, BlockSize = Block, DictionarySize = Block };
+        async Task<long> Allocated(byte[] d)
+            => async ? await AllocatedWhileCompressingAsync(d, options) : AllocatedWhileCompressing(d, options);
+
+        await Allocated(data); // JIT, ArrayPool
+        long least = long.MaxValue; // the least of three: a GC may trim the pool between runs
+        for (int run = 0; run < 3; run++)
+            least = Math.Min(least, await Allocated(data) - await Allocated(whole));
+        await Assert.That(least).IsLessThan(1L << 20);
+    }
+
+    [Test]
+    [Arguments(1)]
+    [Arguments(2)]
+    public async Task ABlockThatCompressedBadly_DoesNotPinItsBuffer(int threads)
+    {
+        using var xz = new XzCompressStream(Stream.Null,
+            new XzCompressOptions { Preset = 0, Threads = threads, BlockSize = 1 << 20 });
+        xz.Write(CompressOutputPinTests.Data(threads << 20, 1, noiseOnly: true));
+        xz.Write(new byte[2 * threads << 20]);
+        await Assert.That(xz.OutputBufferBytes).IsLessThanOrEqualTo(threads * 64L * 1024);
+    }
+
     [Test]
     [Arguments(false)]
     [Arguments(true)]
@@ -220,6 +279,18 @@ public class BlockOutputTests
         else
             xz.Write(new byte[4 << 20]);
         await Assert.That(xz.InputBufferCapacity).IsLessThanOrEqualTo(64 * 1024);
+    }
+
+    [Test]
+    public async Task TheInputBuffer_StopsAtABlockSizeThatIsNoPowerOfTwo()
+    {
+        const int block = 100_000;
+        using var xz = new XzCompressStream(Stream.Null, new XzCompressOptions { Preset = 0, BlockSize = block });
+        for (int i = 0; i < 99; i++)
+            xz.Write(new byte[1000]);
+        await Assert.That(xz.InputBufferCapacity).IsLessThanOrEqualTo(block);
+        xz.Write(new byte[3 * block]);
+        await Assert.That(xz.InputBufferCapacity).IsLessThanOrEqualTo(block);
     }
 
     // Explicit: about 2 GiB of input. Appended whole after a partial block, this write took
