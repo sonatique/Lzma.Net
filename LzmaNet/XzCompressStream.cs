@@ -501,7 +501,7 @@ public sealed class XzCompressStream : Stream
         ulong filterId = _filterId;
         byte[]? filterProps = _filterProps;
 
-        return Task.Run(() =>
+        return StartEncode(() =>
         {
             // If the encode throws, the slot is dropped with the task: the encoder may
             // have stopped mid-block, so it is never reused.
@@ -510,6 +510,22 @@ public sealed class XzCompressStream : Stream
             return new EncodedBlock(slot, start, length, unpaddedSize, len);
         });
     }
+
+    /// <summary>
+    /// Runs the block encodes of the multi-threaded pipeline. Tests replace it to hold
+    /// encodes in flight.
+    /// </summary>
+    internal TaskScheduler EncodeScheduler
+    {
+        get => _encodeScheduler;
+        init => _encodeScheduler = value ?? throw new ArgumentNullException(nameof(value));
+    }
+
+    private readonly TaskScheduler _encodeScheduler = TaskScheduler.Default;
+
+    // Task.Run, on EncodeScheduler.
+    private Task<EncodedBlock> StartEncode(Func<EncodedBlock> encode)
+        => Task.Factory.StartNew(encode, CancellationToken.None, TaskCreationOptions.DenyChildAttach, EncodeScheduler);
 
     private void EnqueueBlock()
     {
