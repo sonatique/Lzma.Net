@@ -29,6 +29,12 @@ Compresses `data` into XZ format and returns the compressed bytes.
 
 **Returns:** `byte[]` — the XZ compressed output.
 
+**Exceptions:**
+
+| Exception | Condition |
+|-----------|-----------|
+| `LzmaException` | The compressed output does not fit in one array (about 2 GiB). Use `XzCompressStream`. |
+
 **Example:**
 
 ```csharp
@@ -56,6 +62,12 @@ Asynchronously compresses `data` into XZ format. Uses `ReadOnlyMemory<byte>` ins
 | `cancellationToken` | `CancellationToken` | Token to cancel the operation. |
 
 **Returns:** `Task<byte[]>` — the XZ compressed output.
+
+**Exceptions:**
+
+| Exception | Condition |
+|-----------|-----------|
+| `LzmaException` | The compressed output does not fit in one array (about 2 GiB). Use `XzCompressStream`. |
 
 **Example:**
 
@@ -244,6 +256,34 @@ using (var xz = new XzCompressStream(output, opts))
 - `DisposeAsync()` — finalizes the XZ stream and disposes resources asynchronously
 
 If a `Write`/`WriteAsync` call throws or is cancelled, the stream is marked failed: later writes and flushes rethrow the original exception, and `Dispose`/`DisposeAsync` release resources without writing the index and footer. The output is then a truncated .xz that readers reject, rather than a valid-looking file that may be missing data. Disposing does not throw in this case, so don't treat the output as complete after catching a write exception.
+
+### Abort
+
+```csharp
+public void Abort()
+```
+
+The stream cannot see a failure in the caller's own loop. If the source read throws or the user cancels, a `using` block still disposes the stream, and disposing seals what was written so far into a valid .xz that passes `xz -t`. Call `Abort()` before the stream is disposed to prevent that: `Dispose`/`DisposeAsync` then wait for block encodes in flight and release resources (and the underlying stream, unless `leaveOpen`) without writing the remaining blocks, the index or the footer. Readers then reject the output as truncated.
+
+`Abort` writes nothing and does not wait, so there is no async variant: the `using` or `await using` that follows does the release. Once the stream is disposed, `Abort` has no effect.
+
+After `Abort`, writes are discarded and flushes do nothing. A wrapper that writes or flushes into the stream from its own `Dispose`, such as a `StreamWriter` or a `BufferedStream`, therefore does not replace your exception with one of its own. If a write had already failed, later writes and flushes still rethrow that failure.
+
+`Abort` is not synchronized. Call it from the code that owns the writes, such as the copy loop's `catch` block, never concurrently with `Write`, `Flush` or `Dispose`: a `Dispose` already running on another thread may still seal the output.
+
+```csharp
+await using var output = File.Create(path);
+await using var xz = new XzCompressStream(output);
+try
+{
+    await source.CopyToAsync(xz, cancellationToken);
+}
+catch
+{
+    xz.Abort();
+    throw;
+}
+```
 
 Use `await using` instead of `using` for async disposal:
 
@@ -440,7 +480,7 @@ When `null` and the full input size is known up front (one-shot `XzCompressor.Co
 public int? BlockSize { get; set; } = null;
 ```
 
-XZ block size in bytes. Must be at least 4096 (4 KB). When `null`, defaults to `max(dictionarySize × 2, 1 MB)`. Smaller blocks reduce peak memory and enable parallel decompression and fine-grained random access (`XzSeekableStream`); larger blocks can improve compression ratio.
+XZ block size in bytes. Must be between 4096 (4 KB) and `XzCompressOptions.MaxBlockSize`, 273 bytes below the longest array the runtime allows (2,147,483,318 bytes on .NET), because a block's input is buffered in one array until the block is full. Writes of any size are taken a block at a time. When `null`, defaults to `max(dictionarySize × 2, 1 MB)`. Smaller blocks reduce peak memory and enable parallel decompression and fine-grained random access (`XzSeekableStream`); larger blocks can improve compression ratio.
 
 ---
 
@@ -501,7 +541,7 @@ Validates all option values. Throws `ArgumentOutOfRangeException` if any are inv
 - `Preset` must be 0–9
 - `Threads` must be ≥ 0
 - `DictionarySize` (if set) must be ≥ 4096
-- `BlockSize` (if set) must be ≥ 4096
+- `BlockSize` (if set) must be 4096 to `MaxBlockSize` (about 2 GiB)
 - `Filter` must be a defined `XzFilterType` value
 - `DeltaDistance` must be 1–256 when `Filter` is `Delta`
 - `CheckType` must be a defined `XzCheckType` value
@@ -527,8 +567,9 @@ of its data is returned. A larger block is decoded forward through a window of a
 twice the dictionary size instead, so memory stays bounded. Its data is returned
 before its check is verified, and corruption is reported by an `LzmaDataErrorException`
 at the end of the block. A seek back within the data the window still holds (at least
-one dictionary; for a BCJ/Delta-filtered block, the current chunk of up to 2 MiB) is
-served from it; a seek further back decodes the block again from its start.
+one dictionary, unless the data resets it; for a BCJ/Delta-filtered block, the current
+chunk of up to 2 MiB) is served from it; a seek further back decodes the block again
+from its start. A read that throws leaves `Position` where it was.
 
 ### Constructor
 
@@ -611,6 +652,16 @@ public LzmaAloneDecompressStream(Stream stream, XzDecompressOptions? options = n
 `XzDecompressOptions.MaxOutputSize` is honored (recommended for untrusted
 input); `Threads` is ignored (the format has no blocks).
 
+`LzmaAloneCompressStream` writes everything when it is disposed, so a `using`
+block that exits on an exception would still produce a valid `.lzma` file of the
+input buffered so far. Call `Abort()` before it is disposed to write nothing
+instead; later writes are discarded. A failed write (such as the
+`LzmaException` that `Write` throws past `MaxInputSize`; up to 5.8.5.2, an
+`LzmaMemoryLimitException`) also makes disposing write nothing, and
+later writes and flushes rethrow it. Disposing does not throw then, so don't
+treat the output as complete after catching a write exception. (Up to 5.8.5.2,
+disposing after a failed write wrote a valid file of the input accepted before it.)
+
 **Example:**
 
 ```csharp
@@ -629,6 +680,156 @@ dec.CopyTo(output);
 | `LzmaDataErrorException` | The data is corrupt or truncated. |
 | `LzmaMemoryLimitException` | The output would exceed `MaxOutputSize`. Only that configured limit throws it. |
 | `LzmaException` | Valid input this implementation cannot handle: a compressed payload or an output that does not fit in one array (about 2 GiB). Raising `MaxOutputSize` does not help. |
+
+---
+
+## MicroLzma
+
+```csharp
+public static class MicroLzma
+```
+
+Support for the **MicroLZMA format**, the LZMA1 variant used by the EROFS file
+system and produced by liblzma's `lzma_microlzma_encoder`. A frame is a raw LZMA1
+range-coded stream whose first byte (always `0x00` in plain LZMA) is replaced with
+the bitwise negation of the LZMA properties byte (lc/lp/pb). It has no header, no
+size fields and no end marker: the frame length, the uncompressed size and the
+dictionary size are stored by the caller, as EROFS does in its metadata.
+
+#### Encode
+
+```csharp
+public static int Encode(ReadOnlySpan<byte> input, Span<byte> output,
+                         MicroLzmaOptions? options, out int bytesConsumed)
+```
+
+Encodes as much of `input` as fits in `output` as one frame and returns the frame
+length; `bytesConsumed` is how much of `input` the frame holds. Same behavior as
+[`MicroLzmaEncoder.Encode`](#microlzmaencoder), which it calls with a throwaway
+encoder: for many frames, keep a `MicroLzmaEncoder` instead.
+
+#### Decode
+
+```csharp
+public static int Decode(ReadOnlySpan<byte> input, Span<byte> output,
+                         int dictionarySize, bool exactSize = true)
+```
+
+Decodes one frame into `output` and returns the number of bytes written, which
+on success is always `output.Length`. `output` also serves as the dictionary
+window, so no separate dictionary buffer is allocated.
+
+| Parameter | Description |
+|-----------|-------------|
+| `input` | The whole frame: exactly the bytes the encoder produced, no more. |
+| `output` | Receives the decoded data. Its length is the uncompressed size to decode. |
+| `dictionarySize` | The dictionary size the frame was encoded with. A match reaching further back is a data error. As in liblzma, values below 4096 count as 4096 and others are rounded up to a multiple of 16. The frame doesn't record it, so store it elsewhere (EROFS keeps it in the superblock). If it isn't known, the uncompressed size is a safe value. |
+| `exactSize` | `true` (default): `output.Length` is the frame's exact uncompressed size, and the frame must decode to exactly that many bytes and end exactly at the end of `input`. `false`: the frame may decode to more; decoding stops once `output` is full and the rest of the frame is not read (liblzma's `uncomp_size_is_exact = false`, the kernel's partial decoding in EROFS). |
+
+**Throws:** `LzmaDataErrorException` if the frame is corrupt or truncated, its
+properties byte is invalid (lc + lp must be at most 4, pb at most 4), a match
+reaches beyond the dictionary size, or, with `exactSize`, the frame does not
+decode to exactly `output.Length` bytes or has bytes left over.
+`ArgumentOutOfRangeException` if `dictionarySize` is negative.
+
+**Example:**
+
+```csharp
+// One EROFS pcluster: the compressed frame and the sizes from the metadata.
+byte[] frame = ReadPcluster(...);
+var output = new byte[decodedLength];
+MicroLzma.Decode(frame, output, dictionarySize: 1 << 16);
+
+// Only the first 4 KiB of a frame that decodes to more (partial decoding).
+var head = new byte[4096];
+MicroLzma.Decode(frame, head, dictionarySize: 1 << 16, exactSize: false);
+```
+
+---
+
+## MicroLzmaEncoder
+
+```csharp
+public sealed class MicroLzmaEncoder : IDisposable
+```
+
+Encodes MicroLZMA frames into a fixed-size output, like liblzma's
+`lzma_microlzma_encoder`, reusing its match finder, probability tables and
+buffers between calls. Not thread-safe: use one instance per thread.
+
+```csharp
+public MicroLzmaEncoder(MicroLzmaOptions? options = null)
+public MicroLzmaOptions Options { get; set; }
+public int Encode(ReadOnlySpan<byte> input, Span<byte> output, out int bytesConsumed)
+public void Dispose()
+```
+
+`Options` is read and validated at every `Encode` call, so it can change between
+calls. Calls whose options select the same encoder settings reuse everything;
+changing the dictionary size, lc/lp/pb, or to a preset with a different match
+finder or parser reallocates.
+
+**`Encode`** fills `output` with one frame holding as much of `input` as fits,
+and returns the frame length:
+
+- `output.Length` is the size limit (for example the EROFS pcluster size). It
+  must be at least 6 bytes, as in liblzma; shorter throws `ArgumentException`.
+- `bytesConsumed` is exact: decoding the frame gives `input[..bytesConsumed]`.
+- "Output filled, input partly consumed" and "all input consumed, output not
+  filled" are both normal results. When the output fills, a few bytes may stay
+  unused because the next symbol would not fit. If no input fits at all, the
+  result is a valid 5-byte frame with `bytesConsumed` 0.
+- Each call is independent and deterministic: the same input, options and output
+  length always give the same frame and `bytesConsumed`, so binary-searching
+  input spans against a frame size is well-defined.
+- `bytesConsumed` is the span the encoder chose, not necessarily the longest
+  that could fit. Encoding stops before the first symbol that would not fit, and
+  a shorter input can end in a smaller symbol, so `input[..(bytesConsumed + 1)]`
+  may still fit in the same output. liblzma behaves the same way. To find the
+  longest span, probe neighboring lengths as well.
+- The whole `input` is read into the encoder's window even when only part fits,
+  so pass no more than you want considered.
+
+**Example:**
+
+```csharp
+var options = new MicroLzmaOptions { Preset = 9, Extreme = true, DictionarySize = 1 << 16 };
+using var encoder = new MicroLzmaEncoder(options);
+
+var pcluster = new byte[4096];
+int pos = 0;
+while (pos < data.Length)
+{
+    int frameLength = encoder.Encode(data.AsSpan(pos), pcluster, out int consumed);
+    WriteFrame(pcluster.AsSpan(0, frameLength), uncompressedSize: consumed);
+    pos += consumed;
+}
+```
+
+---
+
+## MicroLzmaOptions
+
+```csharp
+public sealed class MicroLzmaOptions
+```
+
+| Property | Default | Description |
+|----------|---------|-------------|
+| `Preset` | 6 | 0-9, as in xz: selects the match finder and parser. Unlike `XzCompressOptions.Preset`, it does not set the dictionary size. |
+| `Extreme` | false | Slower, better matches (`xz -e`). erofs-utils' level 109 is `Preset = 9, Extreme = true`. |
+| `Lc` | 3 | Literal context bits, 0-4. |
+| `Lp` | 0 | Literal position bits, 0-4; `Lc + Lp` must be at most 4. |
+| `Pb` | 2 | Position bits, 0-4. |
+| `DictionarySize` | 8 MB | 4 KB to 512 MB. Matches never reach further back. Not stored in the frame: keep it and pass it to `MicroLzma.Decode`. EROFS's limit is 8 MB. |
+
+`Validate()` throws `ArgumentOutOfRangeException` for a setting out of range.
+The defaults are the EROFS ones (3/0/2, 8 MB).
+
+Each `Encode` call resets the match finder, whose tables grow with the
+dictionary, as liblzma's do. For small frames a dictionary near the input size
+is much faster: with 4 KiB frames, an 8 MB dictionary makes each call several
+times slower than 64 KB, for the same output.
 
 ---
 

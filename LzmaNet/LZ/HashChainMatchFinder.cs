@@ -30,8 +30,7 @@ internal sealed class HashChainMatchFinder : SlidingWindowMatchFinder
         : base(dictSize, matchMaxLen, cutValue, LzHash.HashBits(dictSize))
     {
         _niceLen = Math.Min(niceLen, matchMaxLen);
-        _chain = ArrayPool<int>.Shared.Rent(_cyclicBufferSize);
-        Portable.Fill(_chain, -1, 0, _cyclicBufferSize);
+        _chain = ArrayPool<int>.Shared.Rent(_cyclicBufferSize); // cleared by the base on first use
     }
 
     protected override void RebasePositions(int delta)

@@ -28,6 +28,8 @@ public class StreamingFilterTests
         string[] files = Directory.GetFiles(dir).Where(f => Path.GetFileName(f).Contains("clr")).ToArray();
         if (files.Length == 0)
             files = Directory.GetFiles(dir, "*.dll");
+        if (files.Length == 0)
+            throw new InvalidOperationException($"No machine code to test with: {dir} has no runtime libraries.");
         Array.Sort(files, StringComparer.Ordinal);
         int pos = 0;
         for (int i = 0; pos < length; i = (i + 1) % files.Length)
@@ -185,6 +187,25 @@ public class StreamingFilterTests
         return xz.ToArray();
     }
 
+    [Test]
+    [Arguments(1)]
+    [Arguments(4)]
+    public async Task Lzma2BeforeTheLastFilter_IsCorruptData(int threads)
+    {
+        byte[] data = new byte[1000];
+        byte[] xz = StoredChunksXz(data, data, [(0x21, [16])]);
+        foreach (long threshold in new[] { 100L, 1L << 28 }) // streamed, buffered whole
+        {
+            var options = new XzDecompressOptions { Threads = threads, StreamingThreshold = threshold };
+            await Assert.That(() => XzCompressor.Decompress(xz, options)).ThrowsExactly<LzmaDataErrorException>();
+        }
+        await Assert.That(() =>
+        {
+            using var seekable = new XzSeekableStream(new MemoryStream(xz));
+            seekable.ReadByte();
+        }).ThrowsExactly<LzmaDataErrorException>();
+    }
+
     private static byte[] Le32(uint value)
     {
         byte[] bytes = new byte[4];
@@ -301,7 +322,7 @@ public class StreamingFilterTests
         await Assert.That(bad).IsEmpty();
     }
 
-    [Test]
+    [Test, NotInParallel] // measures the whole process's allocations
     [Arguments(1, "-T1")]          // unsized block
     [Arguments(2, "-T1")]
     [Arguments(1, "-T2 --block-size=8MiB")] // sized block
@@ -317,11 +338,13 @@ public class StreamingFilterTests
         using var dec = new XzDecompressStream(source, options);
 
         byte[] first = new byte[1];
-        long before = GC.GetAllocatedBytesForCurrentThread();
+        // Every thread's: with threads: 2 a block may be buffered or decoded by a worker.
+        long before = GC.GetTotalAllocatedBytes(precise: true);
         await Assert.That(dec.Read(first, 0, 1)).IsEqualTo(1);
+        long allocated = GC.GetTotalAllocatedBytes(precise: true) - before;
         // The first byte comes out after a chunk past the threshold, not after the whole block.
         await Assert.That(source.Position).IsLessThan(3L << 20);
-        await Assert.That(GC.GetAllocatedBytesForCurrentThread() - before).IsLessThan(16L << 20);
+        await Assert.That(allocated).IsLessThan(16L << 20);
 
         using var rest = new MemoryStream();
         rest.Write(first);
@@ -390,10 +413,15 @@ public class StreamingFilterTests
                 decodedHash.AppendData(buf, 0, n);
                 total += n;
             }
+            await feed;
+            await proc.WaitForExitAsync();
+            if (proc.ExitCode != 0)
+                throw new InvalidOperationException($"xz exited with {proc.ExitCode}.");
         }
         finally
         {
-            if (!proc.HasExited) proc.Kill();
+            // Only reached with xz running after a failure; it may still exit on its own meanwhile.
+            try { proc.Kill(); } catch (InvalidOperationException) { }
             try { await feed; } catch (IOException) { }
         }
         return (Convert.ToBase64String(fedHash.GetHashAndReset()), Convert.ToBase64String(decodedHash.GetHashAndReset()), total);

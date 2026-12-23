@@ -259,9 +259,14 @@ public class UnsupportedSizeTests
     [Test]
     public async Task LzmaUnknownSizeGrowth_PastOneArray_IsUnsupported_NotALimit()
     {
-        // The step at 2047 MiB needs more than Array.MaxLength. The old int sum wrapped
-        // negative there, skipped this check and reported the file as corrupt.
-        await Assert.That(() => LzmaAloneDecompressStream.CapacityForNextStep(2047 << 20, Array.MaxLength, long.MaxValue))
+        // Near the largest array the step shrinks, so output that ends there still decodes.
+        await Assert.That(LzmaAloneDecompressStream.CapacityForNextStep(2047 << 20, 2047 << 20, long.MaxValue))
+            .IsEqualTo(Array.MaxLength);
+        await Assert.That(LzmaAloneDecompressStream.CapacityForNextStep(Array.MaxLength - 274, Array.MaxLength, long.MaxValue))
+            .IsEqualTo(Array.MaxLength);
+        // No room left. The old int sum wrapped negative near here, skipped this check and
+        // reported the file as corrupt.
+        await Assert.That(() => LzmaAloneDecompressStream.CapacityForNextStep(Array.MaxLength - 273, Array.MaxLength, long.MaxValue))
             .ThrowsExactly<LzmaException>();
         await Assert.That(() => LzmaAloneDecompressStream.CapacityForNextStep(2046 << 20, 2046 << 20, 2046 << 20))
             .ThrowsExactly<LzmaMemoryLimitException>();
@@ -350,6 +355,64 @@ public class UnsupportedSizeTests
         await Assert.That(SeekableReadError(xz)).IsTypeOf<LzmaDataErrorException>();
         await Assert.That(SeekableReadError(xz, new XzDecompressOptions { MaxOutputSize = 2 << 20 }))
             .IsTypeOf<LzmaDataErrorException>();
+    }
+
+    [Test]
+    public async Task SeekableBlock_CompressedSizeDisagreesWithTheIndex_IsADataError()
+    {
+        // The header claims 3 GiB of compressed data, the index a few hundred bytes: corrupt,
+        // not too large to buffer (was LzmaException from the header's size).
+        byte[] lzma2 = Lzma2Claiming(1 << 20);
+        byte[] xz = FilteredXz(lzma2, 3L << 30, null, 1 << 20, delta: false);
+        await Assert.That(SeekableReadError(xz)).IsTypeOf<LzmaDataErrorException>();
+    }
+
+    [Test]
+    public async Task SeekableUnsizedBlock_LongerThanTheIndex_StopsAtTheRecordedSize()
+    {
+        // Chunks may claim 1 byte of output for 60,000 of input, so the recorded output size
+        // alone would let a corrupt block buffer gigabytes. The recorded unpadded size stops it.
+        byte[] chunk = new byte[5 + 60_000];
+        chunk[0] = 0x80;
+        chunk[3] = (60_000 - 1) >> 8;
+        chunk[4] = unchecked((byte)(60_000 - 1));
+        byte[] first = [0xE0, 0, 0, chunk[3], chunk[4], 0x5D, .. new byte[60_000]];
+        byte[] lzma2 = [.. first, .. Enumerable.Repeat(chunk, 99).SelectMany(c => c), 0];
+        byte[] xz = FilteredXz(lzma2, null, null, 20_000, delta: false);
+        // Index the 6 MB block as 100,000 bytes, and the rest of it as a second block.
+        byte[] start = FilteredBlockStart(null, null, delta: false);
+        var result = new MemoryStream();
+        int blocksEnd = start.Length + lzma2.Length + (-(start.Length + lzma2.Length) & 3);
+        result.Write(xz, 0, blocksEnd);
+        long unpadded = start.Length - XzConstants.StreamHeaderSize + lzma2.Length;
+        long indexSize = XzIndex.WriteIndex(result, [(100_000, 20_000), (((unpadded + 3) & ~3L) - 100_000, 1)]);
+        byte[] footer = new byte[XzConstants.StreamFooterSize];
+        XzHeader.WriteStreamFooter(footer, XzConstants.CheckNone, indexSize);
+        result.Write(footer);
+
+        Exception? error = SeekableReadError(result.ToArray());
+        await Assert.That(error).IsTypeOf<LzmaDataErrorException>();
+        await Assert.That(error!.Message).Contains("longer than its index record");
+    }
+
+    [Test]
+    [Arguments(true)]  // the first block cached, the second streamed
+    [Arguments(false)] // the other way around
+    public async Task Seekable_HoldsOneBlockAtATime(bool cachedFirst)
+    {
+        byte[] big = StreamingDecoderTests.MixedData(600_000, 3), small = StreamingDecoderTests.MixedData(100_000, 4);
+        byte[] a = cachedFirst ? small : big, b = cachedFirst ? big : small;
+        byte[] xz = [.. XzCompressor.Compress(a), .. XzCompressor.Compress(b)];
+        using var s = new XzSeekableStream(new MemoryStream(xz), new XzDecompressOptions { MaxCachedBlockSize = 200_000 });
+        byte[] all = [.. a, .. b];
+        foreach (int pos in new[] { 10, a.Length + 10, 20, a.Length - 5 })
+        {
+            byte[] got = new byte[50];
+            s.Position = pos;
+            await Assert.That(s.Read(got, 0, got.Length)).IsEqualTo(got.Length);
+            await Assert.That(got.AsSpan().SequenceEqual(all.AsSpan(pos, got.Length))).IsTrue();
+            await Assert.That(s.HoldsCachedBlock && s.HoldsStreamedBlock).IsFalse();
+        }
     }
 
     [Test]

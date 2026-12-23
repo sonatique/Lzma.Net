@@ -192,6 +192,52 @@ public class SeekableStreamingTests
         }
     }
 
+    /// <summary>Moves 4 bytes from the second index record's unpadded size to the first's.</summary>
+    private static byte[] WithShiftedIndexRecord(byte[] xz)
+    {
+        int indexSize = (BinaryPrimitives.ReadInt32LittleEndian(xz.AsSpan(xz.Length - 8)) + 1) * 4;
+        int indexStart = xz.Length - 12 - indexSize, pos = indexStart + 1;
+        long Next()
+        {
+            long value = 0;
+            for (int shift = 0; ; shift += 7)
+            {
+                byte b = xz[pos++];
+                value |= (long)(b & 0x7F) << shift;
+                if (b < 0x80)
+                    return value;
+            }
+        }
+        var records = new List<(long Unpadded, long Uncompressed)>();
+        for (long count = Next(); count > 0; count--)
+            records.Add((Next(), Next()));
+        records[0] = (records[0].Unpadded + 4, records[0].Uncompressed);
+        records[1] = (records[1].Unpadded - 4, records[1].Uncompressed);
+
+        using var result = new MemoryStream();
+        result.Write(xz, 0, indexStart);
+        long newSize = LzmaNet.Xz.XzIndex.WriteIndex(result, records);
+        byte[] footer = new byte[LzmaNet.Xz.XzConstants.StreamFooterSize];
+        LzmaNet.Xz.XzHeader.WriteStreamFooter(footer, xz[7], newSize);
+        result.Write(footer);
+        return result.ToArray();
+    }
+
+    [Test]
+    [Arguments(1L << 30)]  // cached
+    [Arguments(64L << 10)] // streamed
+    public async Task BlockWhoseUnpaddedSizeDiffersFromTheIndex_IsRejected(long maxCached)
+    {
+        byte[] data = StreamingDecoderTests.MixedData(600 << 10, 18);
+        byte[] xz = WithShiftedIndexRecord(StreamingDecoderTests.Xz("-T1 --block-size=300KiB", data));
+        using var seekable = new XzSeekableStream(new MemoryStream(xz), Cache(maxCached));
+        seekable.Position = 10;
+        var error = await Assert.That(() => seekable.Read(new byte[300 << 10], 0, 300 << 10))
+            .ThrowsExactly<LzmaDataErrorException>();
+        await Assert.That(error!.Message).Contains("unpadded size");
+        await Assert.That(seekable.Position).IsEqualTo(10); // a failed read moves nothing
+    }
+
     [Test]
     public async Task StreamedBlockAboveMaxOutputSize_IsRejected()
     {
