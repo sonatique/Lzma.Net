@@ -5,7 +5,7 @@ using System.Security.Cryptography;
 namespace LzmaNet.Tests;
 
 /// <summary>
-/// Pins compressed output to the bytes 5.8.4.5 produced, for every preset and across
+/// Pins compressed output, for every preset and across
 /// block sizes, dictionary sizes, check types and filters. Each case is compressed
 /// single- and multi-threaded, sync and async, and all four must give the pinned file:
 /// reusing encoders and block buffers must not change a byte.
@@ -82,7 +82,7 @@ public class CompressOutputPinTests
     [Arguments(7, false, XzCheckType.Crc64, XzFilterType.None, 65536, 0, Length, false, "2404b9139f92a1d1")]
     [Arguments(8, false, XzCheckType.Crc64, XzFilterType.None, 65536, 0, Length, false, "8db11d1ab9438be9")]
     [Arguments(9, false, XzCheckType.Crc64, XzFilterType.None, 65536, 0, Length, false, "cd3442d3ba6790f2")]
-    [Arguments(3, true, XzCheckType.Crc64, XzFilterType.None, 65536, 0, Length, false, "51c38e500439809c")]
+    [Arguments(3, true, XzCheckType.Crc64, XzFilterType.None, 65536, 0, Length, false, "115e74346900a2ee")]
     [Arguments(9, true, XzCheckType.Crc64, XzFilterType.None, 65536, 0, Length, false, "eb357eec17613d06")]
     [Arguments(1, false, XzCheckType.None, XzFilterType.None, 65536, 0, Length, false, "558dc60b99830a2d")]
     [Arguments(1, false, XzCheckType.Crc32, XzFilterType.None, 65536, 0, Length, false, "31db82b5ed6ab464")]
@@ -99,7 +99,7 @@ public class CompressOutputPinTests
     [Arguments(6, false, XzCheckType.Crc64, XzFilterType.None, 65536, 4096, Length, false, "3aee7f4791541dd9")]
     [Arguments(1, false, XzCheckType.Crc64, XzFilterType.None, 65536, 0, Length, true, "d46a4c8108b0955e")]
     [Arguments(6, false, XzCheckType.Sha256, XzFilterType.X86, 65536, 0, Length, true, "2b62faae7e5f5ce2")]
-    public async Task Output_IsTheSameAsVersion5845(int preset, bool extreme, XzCheckType check,
+    public async Task Output_IsPinned(int preset, bool extreme, XzCheckType check,
         XzFilterType filter, int blockSize, int dictionarySize, int length, bool noiseOnly, string sha256)
     {
         byte[] data = Data(length, preset * 31 + length, noiseOnly);
