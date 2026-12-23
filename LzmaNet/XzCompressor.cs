@@ -173,8 +173,7 @@ public static class XzCompressor
     /// <summary>
     /// The output of a one-shot compression, returned as one array: refuses to grow past
     /// the largest one with an <see cref="LzmaException"/>, where a plain MemoryStream
-    /// throws IOException or OutOfMemoryException. Every write of a MemoryStream subclass,
-    /// span and async ones included, goes through <see cref="Write(byte[], int, int)"/>.
+    /// throws IOException or OutOfMemoryException. Async writes go through these overrides too.
     /// </summary>
     private sealed class ArrayOutput : MemoryStream
     {
@@ -183,6 +182,15 @@ public static class XzCompressor
             EnsureFits(count);
             base.Write(buffer, offset, count);
         }
+
+#if !NETSTANDARD2_0
+        // Without this, a MemoryStream subclass copies every span write through a pooled array.
+        public override void Write(ReadOnlySpan<byte> buffer)
+        {
+            EnsureFits(buffer.Length);
+            base.Write(buffer);
+        }
+#endif
 
         public override void WriteByte(byte value)
         {

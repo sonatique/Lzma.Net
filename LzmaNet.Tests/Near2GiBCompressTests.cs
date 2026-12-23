@@ -16,9 +16,9 @@ public class Near2GiBCompressTests
     [Test, Explicit]
     public async Task BinaryTree_BlockAtTheLargestArray_Compresses()
     {
-        int size = Portable.ArrayMaxLength - 300;
+        int size = XzCompressOptions.MaxBlockSize;
         byte[] xz = XzCompressor.Compress(new byte[size],
-            new XzCompressOptions { Preset = 6, BlockSize = Portable.ArrayMaxLength });
+            new XzCompressOptions { Preset = 6, BlockSize = size });
         await Assert.That(CountZeros(new XzDecompressStream(new MemoryStream(xz)))).IsEqualTo(size);
     }
 
