@@ -102,7 +102,7 @@ public class StreamingDecoderTests
 
     [Test]
     [Arguments(36)] // 1 GiB declared dictionary
-    [Arguments(39)] // 3 GiB: rejected as unsupported, as before
+    [Arguments(39)] // 3 GiB: more than an int holds (see UnsupportedSizeTests)
     public async Task HugeDeclaredDictionary_DoesNotAllocateIt(int dictByte)
     {
         byte[] data = MixedData(100_000, 3);
@@ -235,7 +235,7 @@ public class StreamingDecoderTests
         byte[] data = MixedData(3 * block, 8);
         byte[] xz = XzCompressor.Compress(data, new XzCompressOptions { Preset = 1, BlockSize = block });
 
-        // Find block 3 (sized blocks, CRC64) and make its header declare a 2 GiB dictionary,
+        // Find block 3 (sized blocks, CRC64) and give its header an invalid dictionary byte,
         // which this decoder rejects while parsing the header.
         int pos = 12;
         for (int i = 0; i < 2; i++)
@@ -246,7 +246,7 @@ public class StreamingDecoderTests
             pos += headerSize + (int)compressed + (int)((4 - (compressed & 3)) & 3) + 8;
         }
         var header = xz.AsSpan(pos, (xz[pos] + 1) * 4);
-        header[header[..^4].LastIndexOfAnyExcept((byte)0)] = 38;
+        header[header[..^4].LastIndexOfAnyExcept((byte)0)] = 41;
         LzmaNet.Check.Crc32.WriteLE(header[..^4], header[^4..]);
 
         var (returned, error) = await ReadUntilFailure(xz, threads);

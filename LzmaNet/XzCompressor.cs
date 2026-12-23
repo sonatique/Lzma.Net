@@ -16,6 +16,9 @@ namespace LzmaNet;
 /// </summary>
 public static class XzCompressor
 {
+    private const string TooLargeForArray =
+        "The decompressed data does not fit in one array; read it through XzDecompressStream.";
+
     /// <summary>
     /// Compresses data into XZ format using the specified options.
     /// </summary>
@@ -64,6 +67,7 @@ public static class XzCompressor
     /// <returns>A byte array containing the decompressed data.</returns>
     /// <exception cref="LzmaFormatException">The data is not in valid XZ format.</exception>
     /// <exception cref="LzmaDataErrorException">The compressed data is corrupt.</exception>
+    /// <exception cref="LzmaException">The decompressed data does not fit in one array (about 2 GiB).</exception>
     public static byte[] Decompress(ReadOnlySpan<byte> compressedData)
     {
         return Decompress(compressedData, threads: 1);
@@ -80,6 +84,7 @@ public static class XzCompressor
     /// <returns>A byte array containing the decompressed data.</returns>
     /// <exception cref="LzmaFormatException">The data is not in valid XZ format.</exception>
     /// <exception cref="LzmaDataErrorException">The compressed data is corrupt.</exception>
+    /// <exception cref="LzmaException">The decompressed data does not fit in one array (about 2 GiB).</exception>
     public static byte[] Decompress(ReadOnlySpan<byte> compressedData, int threads)
     {
         return Decompress(compressedData, new XzDecompressOptions { Threads = threads });
@@ -94,6 +99,7 @@ public static class XzCompressor
     /// <returns>A byte array containing the decompressed data.</returns>
     /// <exception cref="LzmaFormatException">The data is not in valid XZ format.</exception>
     /// <exception cref="LzmaDataErrorException">The compressed data is corrupt.</exception>
+    /// <exception cref="LzmaException">The decompressed data does not fit in one array (about 2 GiB).</exception>
     /// <exception cref="LzmaMemoryLimitException">Output would exceed
     /// <see cref="XzDecompressOptions.MaxOutputSize"/>.</exception>
     public static byte[] Decompress(ReadOnlySpan<byte> compressedData, XzDecompressOptions? options)
@@ -105,7 +111,7 @@ public static class XzCompressor
             writable: false, publiclyVisible: true);
         using var xz = new XzDecompressStream(input, options, leaveOpen: true);
         using var output = new MemoryStream();
-        xz.CopyTo(output);
+        xz.CopyToMemory(output, TooLargeForArray);
         return output.ToArray();
     }
 
@@ -117,6 +123,7 @@ public static class XzCompressor
     /// <returns>A task containing a byte array of the decompressed data.</returns>
     /// <exception cref="LzmaFormatException">The data is not in valid XZ format.</exception>
     /// <exception cref="LzmaDataErrorException">The compressed data is corrupt.</exception>
+    /// <exception cref="LzmaException">The decompressed data does not fit in one array (about 2 GiB).</exception>
     public static async Task<byte[]> DecompressAsync(ReadOnlyMemory<byte> compressedData, CancellationToken cancellationToken = default)
     {
         byte[] inputArray = compressedData.ToArray();
@@ -124,7 +131,7 @@ public static class XzCompressor
             writable: false, publiclyVisible: true);
         await using var xz = new XzDecompressStream(input, leaveOpen: true);
         var output = new MemoryStream();
-        await xz.CopyToAsync(output, cancellationToken).ConfigureAwait(false);
+        await xz.CopyToMemoryAsync(output, TooLargeForArray, cancellationToken).ConfigureAwait(false);
         return output.ToArray();
     }
 
@@ -136,6 +143,7 @@ public static class XzCompressor
     /// <returns>The number of decompressed bytes written to <paramref name="output"/>.</returns>
     /// <exception cref="LzmaFormatException">The data is not in valid XZ format.</exception>
     /// <exception cref="LzmaDataErrorException">The compressed data is corrupt.</exception>
+    /// <exception cref="LzmaException">The decompressed data does not fit in one array (about 2 GiB).</exception>
     /// <exception cref="ArgumentException"><paramref name="output"/> is too small for the decompressed data.</exception>
     public static int Decompress(ReadOnlySpan<byte> compressedData, Span<byte> output)
     {
