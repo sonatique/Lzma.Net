@@ -379,7 +379,7 @@ public sealed class XzCompressStream : Stream
         {
             _encoder?.Dispose();
             _encoder = null; // the constructor rents MiBs and may throw: never keep a disposed one
-            _encoder = new Lzma2Encoder(props);
+            _encoder = NewEncoder(props);
             _encoderDictionarySize = props.DictionarySize;
         }
         return _encoder;
@@ -493,7 +493,7 @@ public sealed class XzCompressStream : Stream
         // Before the input is consumed: a new encoder rents its tables and may throw.
         Slot slot = _idleSlots.Count > 0
             ? _idleSlots.Pop()
-            : new Slot(new Lzma2Encoder(PropsForBlock(len)), new byte[len], NewBlockOutput(len));
+            : new Slot(NewEncoder(PropsForBlock(len)), new byte[len], NewBlockOutput(len));
         _inputBuffer.GetBuffer().AsSpan(_inputStart, len).CopyTo(slot.Input);
         ShiftInputBuffer(len);
 
@@ -563,6 +563,15 @@ public sealed class XzCompressStream : Stream
         _indexRecords.Add((block.UnpaddedSize, block.UncompressedSize));
         ReportProgress(block.UncompressedSize);
     }
+
+    private Lzma2Encoder NewEncoder(LzmaEncoderProperties props)
+    {
+        EncodersCreated++;
+        return new Lzma2Encoder(props);
+    }
+
+    /// <summary>Encoders this stream has built, each with MiBs of tables. Exposed for tests.</summary>
+    internal int EncodersCreated { get; private set; }
 
     private void ReleaseSlot(Slot slot)
     {
