@@ -56,11 +56,34 @@ internal sealed class LzmaDecoder
     private int _lc, _lp, _pb;
     private int _posMask;
     private int _litPosMask;
-    private readonly int _dictLimit;
 
     // State
     private int _state;
     private int _rep0, _rep1, _rep2, _rep3;
+
+    /// <summary>
+    /// Matches must satisfy rep0 (distance - 1) &lt; this; see <see cref="DictionarySizeLimit"/>.
+    /// </summary>
+    private int _distanceLimit = int.MaxValue;
+
+    /// <summary>
+    /// Largest match distance accepted, in bytes: a match reaching further back is a
+    /// data error, as in liblzma's <c>dict_is_distance_valid</c>. Defaults to
+    /// unlimited, where only the decoded window bounds the distance. Every container's
+    /// decoder sets it, from <see cref="DistanceLimit"/> of the declared dictionary size.
+    /// </summary>
+    public int DictionarySizeLimit
+    {
+        get => _distanceLimit;
+        set => _distanceLimit = value;
+    }
+
+    /// <summary>
+    /// The distance limit liblzma derives from a declared dictionary size (lz_decoder_init):
+    /// at least 4 KiB, rounded up to a multiple of 16. Sizes near 2 GiB and more are no limit.
+    /// </summary>
+    internal static int DistanceLimit(uint dictionarySize)
+        => (int)Math.Min((Math.Max(dictionarySize, 4096u) + 15L) & ~15L, int.MaxValue);
 
     // Layout offsets for length coder probs:
     // [0] = choice, [1] = choice2
@@ -84,17 +107,13 @@ internal sealed class LzmaDecoder
     /// <param name="lc">Number of literal context bits (0-8).</param>
     /// <param name="lp">Number of literal position bits (0-4).</param>
     /// <param name="pb">Number of position bits (0-4).</param>
-    /// <param name="dictSize">Dictionary size declared by the container; a match
-    /// distance beyond it is rejected.</param>
-    public LzmaDecoder(int lc, int lp, int pb, uint dictSize)
+    public LzmaDecoder(int lc, int lp, int pb)
     {
         _lc = lc;
         _lp = lp;
         _pb = pb;
         _posMask = (1 << pb) - 1;
         _litPosMask = (1 << lp) - 1;
-        // liblzma's lz_decoder_init: at least 4 KiB, rounded up to a multiple of 16.
-        _dictLimit = (int)Math.Min((Math.Max(dictSize, 4096u) + 15L) & ~15L, int.MaxValue);
 
         int numLitSubcoders = 1 << (lc + lp);
         _probs = new ushort[kLiteral + numLitSubcoders * LzmaConstants.kLitSubcoderSize];
@@ -163,6 +182,26 @@ internal sealed class LzmaDecoder
     {
         DecodeCore(ref rc, output, ref outPos, dictStart, uncompressedSize,
             exactSize: true, allowEndMarker: false);
+    }
+
+    /// <summary>
+    /// Decodes the first <paramref name="uncompressedSize"/> bytes of a stream that
+    /// may continue beyond them: a match crossing that point is truncated and
+    /// decoding stops there, leaving the rest of the input unread. Used for
+    /// MicroLZMA decoding with an inexact uncompressed size (liblzma's
+    /// <c>uncomp_size_is_exact = false</c>, the kernel's partial decoding).
+    /// </summary>
+    /// <param name="rc">Initialized range decoder positioned at the coded data.</param>
+    /// <param name="output">Output buffer; bytes [dictStart, outPos) form the current dictionary.</param>
+    /// <param name="outPos">Current write position in output; advanced by
+    /// <paramref name="uncompressedSize"/> on success.</param>
+    /// <param name="dictStart">Position in output where the current dictionary began.</param>
+    /// <param name="uncompressedSize">Number of bytes to decode.</param>
+    public void DecodePrefix(ref RangeDecoder rc, Span<byte> output, ref int outPos,
+                             int dictStart, int uncompressedSize)
+    {
+        DecodeCore(ref rc, output, ref outPos, dictStart, uncompressedSize,
+            exactSize: false, allowEndMarker: false);
     }
 
     /// <summary>
@@ -373,7 +412,11 @@ internal sealed class LzmaDecoder
                             int dictStart, int uncompressedSize,
                             bool exactSize, bool allowEndMarker)
     {
-        int slack = exactSize ? 0 : LzmaConstants.kMatchMaxLen;
+        // Modes: exactSize (LZMA2 chunks, sized .lzma, MicroLZMA): every symbol must
+        // end inside the region. allowEndMarker (.lzma without a size): the region
+        // end is soft, the last match may overshoot it into the slack. Neither
+        // (MicroLZMA prefix decoding): the last match is truncated at the end.
+        int slack = allowEndMarker ? LzmaConstants.kMatchMaxLen : 0;
         if ((uint)dictStart > (uint)outPos
             || uncompressedSize < 0
             || uncompressedSize > output.Length - outPos - slack)
@@ -531,11 +574,10 @@ internal sealed class LzmaDecoder
                             * LzmaConstants.kNumPosSlots),
                     1u << LzmaConstants.kNumPosSlotBits) - (1 << LzmaConstants.kNumPosSlotBits);
                 rep0 = DecodeDistance(ref rc, ref input, ref probs, distSlot);
-                // liblzma's dict_is_distance_valid also bounds a distance by the
-                // dictionary size; checking new distances suffices, because rep
-                // distances are earlier ones. Signed, so the end marker (-1)
-                // reaches its own check below.
-                if (rep0 >= _dictLimit)
+                // Only new distances need the dictionary-size check: rep matches
+                // reuse distances that passed it. The end marker (-1) passes here
+                // and is handled below.
+                if (rep0 >= _distanceLimit)
                     throw new LzmaDataErrorException("Match distance exceeds the dictionary size.");
                 state = LzmaConstants.StateUpdateMatch(state);
             }
@@ -552,17 +594,22 @@ internal sealed class LzmaDecoder
                 return true;
             }
 
-            if (exactSize && len > end - p)
-                throw new LzmaDataErrorException("LZMA match exceeds chunk boundary.");
+            if (len > end - p)
+            {
+                if (exactSize)
+                    throw new LzmaDataErrorException("LZMA match exceeds chunk boundary.");
+                if (!allowEndMarker)
+                    len = end - p; // prefix decoding: the stream continues past the end
+            }
             if (rep0 < 0 || rep0 >= p)
                 throw new LzmaDataErrorException("Invalid match distance.");
 
             // The fast copy may write up to 7 bytes past the match; allow it
             // only where those bytes are still inside this call's output
             // region, which later symbols overwrite. Near the end of the
-            // region, and without an exact size (.lzma end-marker decoding,
-            // whose region end is soft), take the exact copy.
-            if (exactSize && len + 8 <= end - p)
+            // region, and in .lzma end-marker decoding (whose region end is
+            // soft), take the exact copy.
+            if (!allowEndMarker && len + 8 <= end - p)
                 CopyMatchFast(ref win, p, rep0, len);
             else
                 CopyMatch(output, dictStart + p, rep0, len);

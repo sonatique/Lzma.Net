@@ -17,7 +17,7 @@ internal sealed class Lzma2Decoder : IDisposable
     private LzmaDecoder? _lzmaDecoder;
     private int _lc, _lp, _pb;
     private bool _needProperties;
-    private readonly int _dictSize;
+    private readonly int _distanceLimit;
 
     /// <summary>
     /// Creates a new LZMA2 decoder with the given dictionary size.
@@ -28,7 +28,7 @@ internal sealed class Lzma2Decoder : IDisposable
     {
         if (dictSize < 1)
             throw new LzmaDataErrorException("Invalid LZMA2 dictionary size.");
-        _dictSize = dictSize;
+        _distanceLimit = LzmaDecoder.DistanceLimit((uint)dictSize);
         _needProperties = true;
     }
 
@@ -144,7 +144,7 @@ internal sealed class Lzma2Decoder : IDisposable
             {
                 // Allocate only when the literal-coder shape changes; otherwise
                 // the existing probability arrays are reused via ResetState.
-                _lzmaDecoder = new LzmaDecoder(_lc, _lp, _pb, (uint)_dictSize);
+                _lzmaDecoder = new LzmaDecoder(_lc, _lp, _pb) { DictionarySizeLimit = _distanceLimit };
             }
             else if (resetState)
             {

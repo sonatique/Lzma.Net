@@ -16,7 +16,7 @@ internal sealed class Lzma2Encoder : IDisposable
 {
     private readonly LzmaEncoderProperties _props;
     private readonly int _chunkSize;
-    private LzmaEncoder? _encoder;
+    private readonly LzmaEncoder _encoder;
 
     /// <summary>
     /// Gets the LZMA2 dictionary size property byte for XZ headers.
@@ -37,6 +37,10 @@ internal sealed class Lzma2Encoder : IDisposable
         _chunkSize = Math.Min(1 << 16, Math.Min(1 << 21, props.DictionarySize * 2));
         if (_chunkSize < 4096) _chunkSize = 4096;
         DictionarySizeByte = EncodeDictSize(props.DictionarySize);
+        // Rents the match-finder tables on the constructing thread, not the first Encode's:
+        // XzCompressStream builds encoders on the caller's thread and returns one encoder's
+        // tables there for the next stream, which finds them only if it rents there too.
+        _encoder = new LzmaEncoder(props);
     }
 
     /// <summary>
@@ -57,7 +61,6 @@ internal sealed class Lzma2Encoder : IDisposable
         // Reuse a single MemoryStream across chunks to avoid per-chunk allocation
         using var compressedStream = new MemoryStream(_chunkSize);
 
-        _encoder ??= new LzmaEncoder(_props);
         _encoder.ResetState();
         _encoder.ResetDictionary();
 
@@ -195,7 +198,10 @@ internal sealed class Lzma2Encoder : IDisposable
     }
 
     /// <summary>
-    /// Decodes a dictionary size byte from XZ block headers.
+    /// Decodes a dictionary size byte from XZ block headers. Sizes of 2 GiB and
+    /// more (valid up to 4 GiB - 1) are returned as <see cref="int.MaxValue"/>:
+    /// decode windows are capped by the output and Array.MaxLength anyway, so the
+    /// excess is never used.
     /// </summary>
     internal static int DecodeDictSize(byte encoded)
     {
@@ -206,13 +212,11 @@ internal sealed class Lzma2Encoder : IDisposable
         long value = (encoded & 1) == 0
             ? 1L << logBase
             : (1L << logBase) + (1L << (logBase - 1));
-        if (value > int.MaxValue)
-            throw new LzmaDataErrorException("LZMA2 dictionary size is too large for this decoder.");
-        return (int)value;
+        return (int)Math.Min(value, int.MaxValue);
     }
 
     public void Dispose()
     {
-        _encoder?.Dispose();
+        _encoder.Dispose();
     }
 }

@@ -40,7 +40,8 @@ public class DictionaryLimitTests
         => DeclareXzDictionary(
             XzCompressor.Compress(data, new XzCompressOptions { Preset = 1, DictionarySize = 1 << 20 }), dictByte);
 
-    /// <summary>.lzma of <paramref name="data"/> encoded with a 1 MiB dictionary and declaring <paramref name="dictSize"/>.</summary>
+    /// <summary>.lzma of <paramref name="data"/> declaring <paramref name="dictSize"/>. It is encoded with
+    /// a dictionary of at least the data's length, so every distance in the data is reachable.</summary>
     private static byte[] LzmaDeclaring(byte[] data, uint dictSize)
     {
         var ms = new MemoryStream();
@@ -183,10 +184,18 @@ public class DictionaryLimitTests
         // 3 MiB within a 4 KiB dictionary, then one match 4097 bytes back: the
         // chunk-streamed paths have slid their window by then, but still hold
         // far more than the dictionary.
-        byte[] data = Periodic(4096, 3 << 20, Repeat(4097));
-        byte[] xz = DeclareXzDictionary(XzCompressor.Compress(data,
+        // The two parts use different letters, so no match crosses from the tail into the
+        // periodic part, and that part alone must decode: only the tail can exceed the limit.
+        byte[] tail = Repeat(4097);
+        for (int i = 0; i < tail.Length; i++)
+            tail[i] -= (byte)('a' - 'A');
+        byte[] Encoded(byte[] data) => DeclareXzDictionary(XzCompressor.Compress(data,
             new XzCompressOptions { Preset = 1, DictionarySize = 1 << 20, BlockSize = 1 << 24 }), 0);
-        await Assert.That(await DecodeEveryWay(xz, data, shouldDecode: false)).IsEmpty();
+
+        byte[] periodic = Periodic(4096, 3 << 20, []);
+        await Assert.That(await DecodeEveryWay(Encoded(periodic), periodic, shouldDecode: true)).IsEmpty();
+        byte[] withTail = Periodic(4096, 3 << 20, tail);
+        await Assert.That(await DecodeEveryWay(Encoded(withTail), withTail, shouldDecode: false)).IsEmpty();
     }
 
     [Test]
@@ -222,10 +231,12 @@ public class DictionaryLimitTests
         });
         var errors = proc.StandardError.ReadToEndAsync();
         using var output = new MemoryStream();
-        proc.StandardOutput.BaseStream.CopyTo(output);
-        feed.Wait();
-        errors.Wait();
-        proc.WaitForExit();
+        var read = proc.StandardOutput.BaseStream.CopyToAsync(output);
+        if (!Task.WaitAll([feed, errors, read], 60_000) || !proc.WaitForExit(60_000))
+        {
+            proc.Kill();
+            throw new TimeoutException($"xz {arguments} did not finish within a minute.");
+        }
         return (proc.ExitCode, output.ToArray());
     }
 

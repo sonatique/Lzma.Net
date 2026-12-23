@@ -93,9 +93,17 @@ public sealed class XzCompressOptions
     /// <c>max(dictionarySize × 2, 1 MB)</c>.
     /// Larger blocks improve compression ratio; smaller blocks reduce memory usage
     /// and allow parallel decompression of the output.
-    /// Must be at least 4 KB.
+    /// Must be between 4 KB and <see cref="MaxBlockSize"/>.
     /// </summary>
     public int? BlockSize { get; set; }
+
+    /// <summary>
+    /// Largest <see cref="BlockSize"/>: 273 bytes below the longest array the runtime allows
+    /// (2,147,483,318 bytes on .NET). A block's input is buffered in one array until the block
+    /// is full, and the match finder's copy of it needs 273 bytes of room past its end.
+    /// Writes of any size are taken a block at a time.
+    /// </summary>
+    public static int MaxBlockSize => Portable.ArrayMaxLength - Lzma.LzmaConstants.kMatchMaxLen;
 
     /// <summary>
     /// Optional pre-compression filter (BCJ or Delta) applied before LZMA2.
@@ -140,10 +148,15 @@ public sealed class XzCompressOptions
                 $"Dictionary size must be at most {MaxDictionarySize} bytes (512 MB).");
         if (BlockSize.HasValue && BlockSize.Value < 4096)
             throw new ArgumentOutOfRangeException(nameof(BlockSize), "Block size must be at least 4 KB.");
+        if (BlockSize.HasValue && BlockSize.Value > MaxBlockSize)
+            throw new ArgumentOutOfRangeException(nameof(BlockSize),
+                $"Block size must be at most {MaxBlockSize} bytes: a block and the match finder's margin must fit in one array.");
         if (!Portable.IsDefined(Filter))
             throw new ArgumentOutOfRangeException(nameof(Filter));
         if (Filter == XzFilterType.Delta && (DeltaDistance < 1 || DeltaDistance > 256))
             throw new ArgumentOutOfRangeException(nameof(DeltaDistance), "Delta distance must be 1-256.");
+        if (!Portable.IsDefined(CheckType))
+            throw new ArgumentOutOfRangeException(nameof(CheckType));
     }
 
     /// <summary>
@@ -176,7 +189,7 @@ public sealed class XzCompressOptions
         XzCheckType.Crc32 => XzConstants.CheckCrc32,
         XzCheckType.Crc64 => XzConstants.CheckCrc64,
         XzCheckType.Sha256 => XzConstants.CheckSha256,
-        _ => XzConstants.CheckCrc64
+        _ => throw new ArgumentOutOfRangeException(nameof(CheckType)),
     };
 }
 
