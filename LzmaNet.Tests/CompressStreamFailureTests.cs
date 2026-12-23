@@ -267,7 +267,7 @@ public class CompressStreamFailureTests
 
         // A Write or DisposeAsync that blocks on blocks 2-4 would wait for the release below;
         // the timer releases them anyway, so such a regression fails instead of hanging.
-        using var timeout = new Timer(_ => encodes.Release(), null, 10_000, Timeout.Infinite);
+        using var timeout = new Timer(_ => encodes.Release(), null, 60_000, Timeout.Infinite);
 
         // Enqueuing block 5 writes block 1, which fails while blocks 2-4 are held.
         // A sync Write, and no await before DisposeAsync: the failure must not wait
@@ -309,7 +309,9 @@ public class CompressStreamFailureTests
                 }
                 _first = false;
             }
-            ThreadPool.QueueUserWorkItem(_ => TryExecuteTask(task));
+            // Not the thread pool: Write waits for the first encode, and on a busy runner the
+            // pool may take longer to start it than the test's timeout.
+            new Thread(() => TryExecuteTask(task)) { IsBackground = true }.Start();
         }
 
         public void Release()

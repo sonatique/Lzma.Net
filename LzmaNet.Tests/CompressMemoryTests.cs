@@ -77,18 +77,23 @@ public class CompressMemoryTests
     [Arguments(true)]
     public async Task MultiThreaded_TheFinalPartialBlock_ReusesASlot(bool async)
     {
+        // Counted, not measured: whether a rented table comes from ArrayPool or is allocated
+        // depends on the thread, which moves the byte count by about an encoder's tables.
         byte[] data = CompressOutputPinTests.Data(8 * Block + 5000, 7);
-        byte[] whole = data.AsSpan(0, 8 * Block).ToArray();
         // An explicit dictionary, so the short block needs no smaller encoder.
-        var options = new XzCompressOptions { Preset = 6, Threads = 4, BlockSize = Block, DictionarySize = Block };
-        async Task<long> Allocated(byte[] d)
-            => async ? await AllocatedWhileCompressingAsync(d, options) : AllocatedWhileCompressing(d, options);
-
-        await Allocated(data); // JIT, ArrayPool
-        long least = long.MaxValue; // the least of three: a GC may trim the pool between runs
-        for (int run = 0; run < 3; run++)
-            least = Math.Min(least, await Allocated(data) - await Allocated(whole));
-        await Assert.That(least).IsLessThan(1L << 20);
+        var xz = new XzCompressStream(Stream.Null,
+            new XzCompressOptions { Preset = 6, Threads = 4, BlockSize = Block, DictionarySize = Block });
+        if (async)
+        {
+            await xz.WriteAsync(data);
+            await xz.DisposeAsync();
+        }
+        else
+        {
+            xz.Write(data);
+            xz.Dispose();
+        }
+        await Assert.That(xz.EncodersCreated).IsEqualTo(4);
     }
 
     [Test]
