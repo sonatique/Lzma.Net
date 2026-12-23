@@ -123,7 +123,12 @@ internal static class XzBlock
             if (!FilterFactory.IsSupported(id))
                 throw new LzmaException($"Unsupported XZ filter: 0x{id:X}.");
             if (f < filters.Length)
+            {
+                // LZMA2 is only valid as the last filter (liblzma's lzma_validate_chain).
+                if (id == XzConstants.FilterIdLzma2)
+                    throw new LzmaDataErrorException("LZMA2 must be the last filter in an XZ block.");
                 filters[f] = (id, props);
+            }
         }
         if (id != XzConstants.FilterIdLzma2)
             throw new LzmaException("Last filter in XZ block must be LZMA2.");
@@ -202,6 +207,9 @@ internal static class XzBlock
 
                 if (!FilterFactory.IsSupported(filterId))
                     throw new LzmaException($"Unsupported XZ filter: 0x{filterId:X}.");
+
+                if (f < numFilters - 1 && filterId == XzConstants.FilterIdLzma2)
+                    throw new LzmaDataErrorException("LZMA2 must be the last filter in an XZ block.");
 
                 filterInfos[f] = (filterId, filterProps);
             }
