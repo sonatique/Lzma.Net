@@ -58,6 +58,14 @@ internal abstract class SlidingWindowMatchFinder : IMatchFinder
 
     private bool _disposed;
 
+    /// <summary>
+    /// The rented tables hold garbage until the first <see cref="Reset"/> or
+    /// <see cref="SetInput"/> clears them. The constructor leaves that to the thread that
+    /// encodes: XzCompressStream builds its encoders on the caller's thread, and an encoder
+    /// resets the finder before its first block anyway, so clearing here did the work twice.
+    /// </summary>
+    private bool _tablesCleared;
+
     protected SlidingWindowMatchFinder(int dictSize, int matchMaxLen, int cutValue, int hashBits)
     {
         _windowSize = Math.Max(dictSize, 2);
@@ -69,7 +77,6 @@ internal abstract class SlidingWindowMatchFinder : IMatchFinder
         _hashMask = (1 << hashBits) - 1;
         int hashSize = LzHash.TableSize(_hashMask);
         _hash = ArrayPool<int>.Shared.Rent(hashSize);
-        Portable.Fill(_hash, -1, 0, hashSize);
 
         // Sized so a full cyclic span can accumulate behind the window before the
         // buffer fills, which is what guarantees a cyclic-multiple slide is
@@ -100,6 +107,8 @@ internal abstract class SlidingWindowMatchFinder : IMatchFinder
 
     public void SetInput(ReadOnlySpan<byte> data)
     {
+        if (!_tablesCleared)
+            ClearTables();
         EnsureCapacity(data.Length);
         data.CopyTo(_buffer.AsSpan(_streamPos));
         _streamPos += data.Length;
@@ -175,8 +184,14 @@ internal abstract class SlidingWindowMatchFinder : IMatchFinder
         _pos = 0;
         _streamPos = 0;
         _hashUpdatedAtPos = false;
+        ClearTables();
+    }
+
+    private void ClearTables()
+    {
         Portable.Fill(_hash, -1, 0, LzHash.TableSize(_hashMask));
         ClearPositions();
+        _tablesCleared = true;
     }
 
     public abstract int FindMatches(Span<int> distances, Span<int> lengths, int maxMatches);
