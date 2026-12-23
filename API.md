@@ -612,7 +612,9 @@ block that exits on an exception would still produce a valid `.lzma` file of the
 input buffered so far. Call `Abort()` before it is disposed to write nothing
 instead; later writes are discarded. A failed write (such as the exception
 `Write` throws past `MaxInputSize`) also makes disposing write nothing, and
-later writes and flushes rethrow it.
+later writes and flushes rethrow it. Disposing does not throw then, so don't
+treat the output as complete after catching a write exception. (Up to 5.8.5.2,
+disposing after a failed write wrote a valid file of the input accepted before it.)
 
 **Example:**
 

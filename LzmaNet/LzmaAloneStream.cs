@@ -144,7 +144,15 @@ public sealed class LzmaAloneCompressStream : Stream
     /// <para>Abort is not synchronized. Call it from the code that owns the writes, such as the
     /// copy loop's <c>catch</c> block, never concurrently with Write or Dispose.</para>
     /// </remarks>
-    public void Abort() => _aborted = true;
+    public void Abort()
+    {
+        if (_disposed)
+            return;
+        _aborted = true;
+        // Never compressed now, and up to MaxInputSize: don't hold it until Dispose.
+        _inputBuffer.SetLength(0);
+        _inputBuffer.Capacity = 0;
+    }
 
     /// <summary>
     /// Writes nothing: the whole input is compressed when the stream is disposed. After a
@@ -152,7 +160,14 @@ public sealed class LzmaAloneCompressStream : Stream
     /// the output will be left empty, so a flush must not look successful.
     /// <see cref="Stream.FlushAsync(CancellationToken)"/> runs this too.
     /// </summary>
-    public override void Flush() => _failure?.Throw();
+    public override void Flush()
+    {
+        Portable.ThrowIfDisposed(_disposed, this);
+        _failure?.Throw();
+    }
+
+    /// <summary>Capacity of the input buffer. Exposed for tests.</summary>
+    internal int InputBufferCapacity => _inputBuffer.Capacity;
 
     private void Finalize_()
     {

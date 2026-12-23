@@ -534,6 +534,26 @@ public class CompressStreamAbortInteropTests
         await Assert.That(await XzTestExitCode(sink.ToArray())).IsNotEqualTo(0);
     }
 
+    [Test]
+    public async Task LzmaAlone_Abort_ReleasesTheBufferedInput()
+    {
+        using var lzma = new LzmaAloneCompressStream(new MemoryStream(), preset: 0);
+        lzma.Write(new byte[1 << 20]);
+        lzma.Abort();
+        await Assert.That(lzma.InputBufferCapacity).IsEqualTo(0);
+        lzma.Write(new byte[1 << 20]); // discarded
+        await Assert.That(lzma.InputBufferCapacity).IsEqualTo(0);
+    }
+
+    [Test]
+    public async Task LzmaAlone_AfterDispose_FlushThrows_AndAbortDoesNothing()
+    {
+        var lzma = new LzmaAloneCompressStream(new MemoryStream(), preset: 0);
+        lzma.Dispose();
+        await Assert.That(() => lzma.Flush()).Throws<ObjectDisposedException>();
+        lzma.Abort();
+    }
+
     private static async Task<int> XzTestExitCode(byte[] file)
     {
         using var proc = Process.Start(new ProcessStartInfo
