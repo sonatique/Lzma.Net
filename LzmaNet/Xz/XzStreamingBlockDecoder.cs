@@ -74,6 +74,8 @@ internal sealed class XzStreamingBlockDecoder : IDisposable
     private long _uncompressed;
 
     public byte[] Window => _window;
+    /// <summary>The filters' output buffer, or null for a block without filters.</summary>
+    public byte[]? FilteredBuffer => _filtered;
     /// <summary>The buffer the ranges returned by <see cref="NextChunk"/> refer to.</summary>
     public byte[] Output => _filtered ?? _window;
     /// <summary>
@@ -85,9 +87,9 @@ internal sealed class XzStreamingBlockDecoder : IDisposable
     public long UnpaddedSize { get; private set; }
     public long UncompressedSize => _uncompressed;
 
-    // spareWindow: a window left by a previous block, reused to avoid reallocating.
+    // spareWindow, spareFiltered: buffers left by a previous block, reused to avoid reallocating.
     public XzStreamingBlockDecoder(Stream input, int headerSize, XzBlock.BlockHeaderInfo info,
-        int checkType, long maxOutput, byte[]? spareWindow)
+        int checkType, long maxOutput, byte[]? spareWindow, byte[]? spareFiltered = null)
     {
         _input = input;
         _headerSize = headerSize;
@@ -115,7 +117,7 @@ internal sealed class XzStreamingBlockDecoder : IDisposable
                 var (id, props) = info.Filters[_filters.Length - 1 - i];
                 _filters[i] = new FilterStage(FilterFactory.Create(id, props), FilterFactory.GetStartPosition(id, props));
             }
-            _filtered = []; // grown to the chunks' size by RunFilters
+            _filtered = spareFiltered ?? []; // grown to the chunks' size by RunFilters
         }
         if (checkType == XzConstants.CheckSha256)
             _sha256 = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
