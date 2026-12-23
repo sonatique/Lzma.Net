@@ -98,11 +98,12 @@ public sealed class XzCompressOptions
     public int? BlockSize { get; set; }
 
     /// <summary>
-    /// Largest <see cref="BlockSize"/>: the longest array the runtime allows (2,147,483,591
-    /// bytes on .NET), since a block's input is buffered in one array until the block is full.
+    /// Largest <see cref="BlockSize"/>: 273 bytes below the longest array the runtime allows
+    /// (2,147,483,318 bytes on .NET). A block's input is buffered in one array until the block
+    /// is full, and the match finder's copy of it needs 273 bytes of room past its end.
     /// Writes of any size are taken a block at a time.
     /// </summary>
-    public static int MaxBlockSize => Portable.ArrayMaxLength;
+    public static int MaxBlockSize => Portable.ArrayMaxLength - Lzma.LzmaConstants.kMatchMaxLen;
 
     /// <summary>
     /// Optional pre-compression filter (BCJ or Delta) applied before LZMA2.
@@ -149,7 +150,7 @@ public sealed class XzCompressOptions
             throw new ArgumentOutOfRangeException(nameof(BlockSize), "Block size must be at least 4 KB.");
         if (BlockSize.HasValue && BlockSize.Value > MaxBlockSize)
             throw new ArgumentOutOfRangeException(nameof(BlockSize),
-                $"Block size must be at most {MaxBlockSize} bytes, the longest array the runtime allows.");
+                $"Block size must be at most {MaxBlockSize} bytes: a block and the match finder's margin must fit in one array.");
         if (!Portable.IsDefined(Filter))
             throw new ArgumentOutOfRangeException(nameof(Filter));
         if (Filter == XzFilterType.Delta && (DeltaDistance < 1 || DeltaDistance > 256))
