@@ -217,7 +217,11 @@ public class DictionaryLimitTests
             UseShellExecute = false,
             CreateNoWindow = true,
         })!;
-        var feed = Task.Run(() =>
+        // Threads of their own: with every pool thread busy in other tests, pool tasks may not
+        // start for a minute, and xz waits for them.
+        static Task OnItsOwnThread(Action action) => Task.Factory.StartNew(action, CancellationToken.None,
+            TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        var feed = OnItsOwnThread(() =>
         {
             try
             {
@@ -229,13 +233,13 @@ public class DictionaryLimitTests
                 // xz stopped reading: it rejected the input.
             }
         });
-        var errors = proc.StandardError.ReadToEndAsync();
+        var errors = OnItsOwnThread(() => proc.StandardError.ReadToEnd());
         using var output = new MemoryStream();
-        var read = proc.StandardOutput.BaseStream.CopyToAsync(output);
-        if (!Task.WaitAll([feed, errors, read], 60_000) || !proc.WaitForExit(60_000))
+        var read = OnItsOwnThread(() => proc.StandardOutput.BaseStream.CopyTo(output));
+        if (!Task.WaitAll([feed, errors, read], 120_000) || !proc.WaitForExit(120_000))
         {
             proc.Kill();
-            throw new TimeoutException($"xz {arguments} did not finish within a minute.");
+            throw new TimeoutException($"xz {arguments} did not finish within two minutes.");
         }
         return (proc.ExitCode, output.ToArray());
     }
